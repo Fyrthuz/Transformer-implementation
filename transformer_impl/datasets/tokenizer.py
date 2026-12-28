@@ -106,3 +106,49 @@ def train_bpe_tokenizer(texts, vocab_size=4096, cache_path=None, extra_special_t
     tok = BPETokenizer(vocab_size=vocab_size, split_digits=split_digits)
     tok.train(texts, cache_path=cache_path, extra_special_tokens=extra_special_tokens)
     return tok
+
+
+class HFTokenizerWrapper:
+    """Lightweight wrapper around any HuggingFace `tokenizer.json` using `tokenizers` only."""
+
+    def __init__(self, path: str):
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError(f"Tokenizer file not found: {path}")
+        self.path = path
+        self.tokenizer = Tokenizer.from_file(path)
+        self.pad_token_id = self._first_token_id(
+            ['<pad>', '[PAD]', '<|padding|>', '<|endoftext|>', '<|eot_id|>', '</s>'], default=0
+        )
+
+    def _first_token_id(self, candidates: list[str], default=None):
+        for tok in candidates:
+            tid = self.tokenizer.token_to_id(tok)
+            if tid is not None:
+                return tid
+        return default
+
+    def encode(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text).ids
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return self.tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+    @property
+    def eos_token_id(self):
+        return self._first_token_id(['<eos>', '<|endoftext|>', '<|eot_id|>', '<|im_end|>', '</s>'])
+
+    @property
+    def bos_token_id(self):
+        return self._first_token_id(['<bos>', '<|begin_of_text|>', '<s>'])
+
+    @property
+    def think_start_id(self):
+        return self._first_token_id(['<think>'])
+
+    @property
+    def think_end_id(self):
+        return self._first_token_id(['</think>'])
+
+    @property
+    def vocab_size(self) -> int:
+        return int(self.tokenizer.get_vocab_size())

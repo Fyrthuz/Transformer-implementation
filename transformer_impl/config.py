@@ -207,6 +207,32 @@ class PPOConfig(TrainingStageMixin):
 
 
 @dataclass
+class DistillConfig(TrainingStageMixin):
+    enabled: bool = False
+    teacher_type: Literal["local", "offline_logits", "hf"] = "local"
+    teacher_config: str | None = None
+    teacher_model_path: str | None = None
+    teacher_hf_model: str | None = None
+    teacher_num_loops: int | None = None
+    offline_logits_path: str | None = None
+    kd_mode: Literal["forward_kl", "reverse_kl", "jsd"] = "forward_kl"
+    temperature: float = 2.0
+    alpha: float = 0.5
+    top_k: int = 64
+    hidden_loss_coef: float = 0.0
+    hidden_loss_metric: Literal["cosine", "mse"] = "cosine"
+    loss_on_response_only: bool = True
+    gradient_accumulation_steps: int = 1
+    mixed_precision: str | None = "bf16"
+    logging: str = "tensorboard"
+    log_interval: int = 10
+    save_steps: int = 500
+    eval_steps: int = 500
+    warmup_steps: int = 0
+    max_steps: int = 100000
+
+
+@dataclass
 class GRPOConfig(TrainingStageMixin):
     enabled: bool = False
     group_size: int = 8
@@ -218,6 +244,9 @@ class GRPOConfig(TrainingStageMixin):
     dr_grpo: bool = False
     think_len_bonus: float = 0.0
     eval_reasoning_samples: int = 20
+    enable_tools: bool = False
+    max_tool_calls: int = 3
+    tool_pack: str = "cyber"
     gradient_accumulation_steps: int = 1
     mixed_precision: str | None = None
     logging: str = "tensorboard"
@@ -266,6 +295,9 @@ class DatasetConfig:
     max_train_chunks: int = 35000
     max_test_chunks: int = 2000
     packing: bool = False
+    tokenizer_path: str | None = None
+    extra_jsonl_path: str | None = None
+    offline_only: bool = False
 
 
 @dataclass
@@ -305,6 +337,7 @@ class ExperimentConfig:
     dpo: DPOConfig = field(default_factory=DPOConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     grpo: GRPOConfig = field(default_factory=GRPOConfig)
+    distill: DistillConfig = field(default_factory=DistillConfig)
     peft: PEFTConfig = field(default_factory=PEFTConfig)
     distributed: DistributedConfig = field(default_factory=DistributedConfig)
     seed: int = 42

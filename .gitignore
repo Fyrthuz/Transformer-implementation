@@ -17,6 +17,8 @@ data/
 tinyshakespeare.txt
 *.pt
 *.pth
+*.sqlite
+*.db
 best_model.pt
 
 # Python version (pyenv)

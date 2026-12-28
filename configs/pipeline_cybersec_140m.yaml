@@ -1,0 +1,17 @@
+name: cybersec_140m_bilingual
+stages:
+  - name: Stage 1 — Bilingual CyberSec CPT (CVE + CVSS + CWE + Sanitized HackerOne + CTI + Replay)
+    command: pretrain
+    config: configs/cybersec_140m_cpt.yaml
+  - name: Stage 2 — Bilingual CyberSec SFT + CoT (Fenrir + Primus + CVE/CVSS + HackerOne + Verifiable CoT)
+    command: sft
+    config: configs/cybersec_140m_sft.yaml
+  - name: Stage 3 — White-Box Knowledge Distillation (JSD, local or offline top-K logits)
+    command: distill
+    config: configs/cybersec_140m_distill.yaml
+  - name: Stage 4 — Defensive Preference Alignment DPO
+    command: dpo
+    config: configs/cybersec_140m_dpo.yaml
+  - name: Stage 5 — Verifiable CyberSec GRPO-R1 (CVSS + CIDR + IOC + CWE/MITRE + Sigma/YARA)
+    command: grpo
+    config: configs/cybersec_140m_grpo.yaml

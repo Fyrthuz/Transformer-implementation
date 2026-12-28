@@ -23,6 +23,11 @@ class GenerationRequest:
     eos_token_id: int | None = None
     num_loops: int | None = None
     enable_calculator: bool = False
+    enable_tools: bool = False
+    tool_registry: object | None = None
+    max_tool_calls: int = 4
+    tool_calls_used: int = 0
+    _last_tool_scan_len: int = 0
     generated_ids: list[int] = field(default_factory=list)
     pending_injected: deque[int] = field(default_factory=deque)
     finished: bool = False
@@ -68,6 +73,9 @@ class InferenceEngine:
         eos_token_id: int | None = None,
         num_loops: int | None = None,
         enable_calculator: bool = False,
+        enable_tools: bool = False,
+        tool_registry: object | None = None,
+        max_tool_calls: int = 4,
         request_id: str | None = None,
     ) -> str:
         if prompt_ids is None:
@@ -88,6 +96,9 @@ class InferenceEngine:
             eos_token_id=eos_token_id,
             num_loops=num_loops,
             enable_calculator=enable_calculator,
+            enable_tools=enable_tools,
+            tool_registry=tool_registry,
+            max_tool_calls=max_tool_calls,
         )
         with self._lock:
             self.waiting.append(req)
@@ -111,6 +122,8 @@ class InferenceEngine:
             repetition_penalty=req.repetition_penalty,
         ).item()
         req.generated_ids.append(next_id)
+        self._maybe_inject_calculator(req)
+        self._maybe_inject_tool_call(req)
         return next_id
 
     @torch.no_grad()
@@ -137,6 +150,44 @@ class InferenceEngine:
         inject_ids = inject_ids[:remaining]
         if inject_ids:
             req.pending_injected.extend(inject_ids)
+
+    @torch.no_grad()
+    def _maybe_inject_tool_call(self, req: GenerationRequest) -> None:
+        """Agentic TIR: when generated text closes `</tool_call>`, execute in the sandbox
+        ToolRegistry and queue exact `<tool_response>...</tool_response>` tokens into the KV stream.
+        """
+        if not req.enable_tools or self.tokenizer is None or req.pending_injected:
+            return
+        if req.tool_calls_used >= req.max_tool_calls:
+            return
+        if len(req.generated_ids) >= req.max_new_tokens:
+            return
+        suffix_ids = req.generated_ids[req._last_tool_scan_len:]
+        if not suffix_ids:
+            return
+        suffix_text = self.tokenizer.decode(suffix_ids)
+        if "</tool_call>" not in suffix_text:
+            return
+        from transformer_impl.agents.protocol import parse_tool_calls, format_tool_response
+        from transformer_impl.agents.tools import build_default_cyber_registry
+
+        calls = parse_tool_calls(suffix_text)
+        if not calls:
+            return
+        tc = calls[-1]
+        registry = req.tool_registry if req.tool_registry is not None else build_default_cyber_registry()
+        req.tool_registry = registry
+        result = registry.execute(tc["name"], tc["arguments"])
+        resp_block = "\n" + format_tool_response(tc["name"], result) + "\n"
+        inject_ids = self.tokenizer.encode(resp_block)
+        if not inject_ids:
+            return
+        remaining = max(0, req.max_new_tokens - len(req.generated_ids))
+        inject_ids = inject_ids[:remaining]
+        if inject_ids:
+            req.pending_injected.extend(inject_ids)
+            req.tool_calls_used += 1
+            req._last_tool_scan_len = len(req.generated_ids) + len(inject_ids)
 
     @torch.no_grad()
     def _decode_request(self, req: GenerationRequest) -> int:
@@ -169,6 +220,7 @@ class InferenceEngine:
         ).item()
         req.generated_ids.append(next_id)
         self._maybe_inject_calculator(req)
+        self._maybe_inject_tool_call(req)
         return next_id
 
     def _check_finished(self, req: GenerationRequest, tok_id: int) -> bool:

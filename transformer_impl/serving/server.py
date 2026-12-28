@@ -24,7 +24,10 @@ class CompletionRequest(BaseModel):
 
 class ChatMessage(BaseModel):
     role: str
-    content: str
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -38,21 +41,71 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     num_loops: int | None = None
     enable_calculator: bool = True
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    enable_tools: bool = False
+    max_tool_calls: int = Field(default=4, ge=1, le=12)
+    tool_pack: str = "cyber"
 
 
-def _format_chat_prompt(messages: list[ChatMessage]) -> str:
-    """Format chat messages matching the training template (`User: ...\nAssistant:\n`)."""
+def _format_tools_header(tools: list[dict[str, Any]] | None, tool_choice: str | dict[str, Any] | None = None) -> str | None:
+    if not tools or tool_choice == "none":
+        return None
+    items = []
+    for t in tools:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters") or {}
+        props = ",".join((params.get("properties") or {}).keys()) if isinstance(params, dict) else ""
+        items.append(f"{name}({props})")
+    return (
+        "System: Tools: " + "; ".join(items)
+        + '. Call: <tool_call>{"name":"<tool>","arguments":{...}}</tool_call>'
+    )
+
+
+def _format_chat_prompt(
+    messages: list[ChatMessage],
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+) -> str:
+    """Format chat messages matching the training template (`User: ...\nAssistant:\n`),
+    including OpenAI `tools`, assistant `tool_calls`, and `role="tool"` responses.
+    """
+    from transformer_impl.agents.protocol import format_tool_call, format_tool_response
+
     parts = []
+    tools_hdr = _format_tools_header(tools, tool_choice=tool_choice)
+    if tools_hdr:
+        parts.append(tools_hdr)
     for m in messages:
         role = m.role.strip().lower()
-        content = m.content.strip()
-        if not content:
-            continue
-        if role == "system":
-            parts.append(f"System: {content}")
+        content = (m.content or "").strip()
+        if role == "tool":
+            parts.append(format_tool_response(m.name or "tool", content))
         elif role == "assistant":
-            parts.append(f"Assistant:\n{content}")
-        else:
+            segs = []
+            if content:
+                segs.append(content)
+            if m.tool_calls:
+                for tc in m.tool_calls:
+                    fn = tc.get("function", tc) if isinstance(tc, dict) else {}
+                    t_name = str(fn.get("name") or "")
+                    t_args = fn.get("arguments", {})
+                    if isinstance(t_args, str):
+                        try:
+                            t_args = json.loads(t_args)
+                        except Exception:
+                            t_args = {}
+                    if t_name:
+                        segs.append(format_tool_call(t_name, t_args))
+            if segs:
+                parts.append("Assistant:\n" + "\n".join(segs))
+        elif role == "system" and content:
+            parts.append(f"System: {content}")
+        elif content:
             parts.append(f"User: {content}")
     parts.append("Assistant:\n")
     return "\n".join(parts)
@@ -763,9 +816,14 @@ def create_app(engine: InferenceEngine, model_name: str = "transformer-impl") ->
 
     @app.post("/v1/chat/completions")
     def chat_completions(req: ChatCompletionRequest):
+        from transformer_impl.agents.protocol import parse_tool_calls, strip_tool_blocks
+        from transformer_impl.agents.tools import get_tool_pack
+
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
-        prompt = _format_chat_prompt(req.messages)
+        active_registry = get_tool_pack(req.tool_pack) if req.enable_tools else None
+        prompt_tools = req.tools if req.tools else (active_registry.to_openai_tools() if active_registry else None)
+        prompt = _format_chat_prompt(req.messages, tools=prompt_tools, tool_choice=req.tool_choice)
         eos_id = getattr(engine.tokenizer, "eos_token_id", None) if engine.tokenizer else None
 
         if req.stream:
@@ -780,6 +838,9 @@ def create_app(engine: InferenceEngine, model_name: str = "transformer-impl") ->
                     eos_token_id=eos_id,
                     num_loops=req.num_loops,
                     enable_calculator=req.enable_calculator,
+                    enable_tools=req.enable_tools,
+                    tool_registry=active_registry,
+                    max_tool_calls=req.max_tool_calls,
                 ):
                     payload = {
                         "id": req_id,
@@ -817,8 +878,49 @@ def create_app(engine: InferenceEngine, model_name: str = "transformer-impl") ->
             eos_token_id=eos_id,
             num_loops=req.num_loops,
             enable_calculator=req.enable_calculator,
+            enable_tools=req.enable_tools,
+            tool_registry=active_registry,
+            max_tool_calls=req.max_tool_calls,
         )[0]
         text = _decode_clean(engine.tokenizer, finished.generated_ids)
+
+        if req.tools and not req.enable_tools:
+            parsed_calls = parse_tool_calls(text)
+            if parsed_calls:
+                openai_calls = [
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:10]}",
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
+                        },
+                    }
+                    for tc in parsed_calls
+                ]
+                return {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": strip_tool_blocks(text) or None,
+                                "tool_calls": openai_calls,
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": len(finished.prompt_ids),
+                        "completion_tokens": len(finished.generated_ids),
+                        "total_tokens": len(finished.prompt_ids) + len(finished.generated_ids),
+                    },
+                }
+
         return {
             "id": req_id,
             "object": "chat.completion",

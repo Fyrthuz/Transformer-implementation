@@ -19,6 +19,13 @@ class GRPOTrainer(BaseTrainer):
         self.dr_grpo = getattr(self.stage_cfg, "dr_grpo", False)
         self.think_len_bonus = getattr(self.stage_cfg, "think_len_bonus", 0.0)
         self.eval_reasoning_samples = getattr(self.stage_cfg, "eval_reasoning_samples", 20)
+        self.enable_tools = bool(getattr(self.stage_cfg, "enable_tools", False))
+        self.max_tool_calls = int(getattr(self.stage_cfg, "max_tool_calls", 3))
+        self.tool_pack = getattr(self.stage_cfg, "tool_pack", "cyber")
+        self.tool_registry = None
+        if self.enable_tools:
+            from transformer_impl.agents import get_tool_pack
+            self.tool_registry = get_tool_pack(self.tool_pack)
         self.verifier = get_verifier(self.reward_fn, self.reward_fn_config)
         self.ref_model = self._build_reference_model()
         self._last_grpo_stats: dict[str, float] = {}
@@ -39,8 +46,12 @@ class GRPOTrainer(BaseTrainer):
 
     def _get_train_data(self):
         data = self.dataset_output.train_data
-        if self.reward_fn in ("math", "exact_match", "composite") and data and isinstance(data[0], dict):
-            verifiable = [x for x in data if x.get("answer_num")]
+        verifiable_fns = (
+            "math", "exact_match", "composite",
+            "cyber", "cyber_agent", "cyber_cvss", "cyber_cidr", "cyber_ioc", "cyber_mitre_cwe", "cyber_rule",
+        )
+        if self.reward_fn in verifiable_fns and data and isinstance(data[0], dict):
+            verifiable = [x for x in data if x.get("reference") is not None or x.get("answer_num")]
             if verifiable:
                 return verifiable
         return data
@@ -60,20 +71,24 @@ class GRPOTrainer(BaseTrainer):
             answers = batch.get("answer", [None] * B)
             answer_nums = batch.get("answer_num", [None] * B)
             tests_list = batch.get("tests", [None] * B)
+            references = batch.get("reference", [None] * B)
         elif isinstance(batch, torch.Tensor):
             prompts = batch.to(self.device)
             B = prompts.size(0)
             answers = [None] * B
             answer_nums = [None] * B
             tests_list = [None] * B
+            references = [None] * B
         else:
             prompts = self._tensor(batch)
             B = prompts.size(0)
             answers = [None] * B
             answer_nums = [None] * B
             tests_list = [None] * B
+            references = [None] * B
 
         all_responses = []
+        all_loss_masks = []
         all_rewards = []
         all_ref_logps = []
         all_prompt_lens = []
@@ -81,13 +96,23 @@ class GRPOTrainer(BaseTrainer):
         pass_hits = 0
         total_comps = 0
         think_char_sum = 0
+        tool_call_hits = 0
+        valid_tool_hits = 0
 
         with torch.no_grad():
             for i in range(B):
                 p_clean = self._strip_right_pad(prompts[i]).unsqueeze(0)
                 p_len = p_clean.size(1)
-                responses = self._generate_group(p_clean)  # (group_size, T_gen)
-                if self.reward_fn == "code" and isinstance(tests_list, list) and tests_list[i] is not None:
+                if self.enable_tools and self.tool_registry is not None:
+                    responses, loss_masks, tc_cnt, vtc_cnt = self._generate_group_with_tools(p_clean)
+                    tool_call_hits += tc_cnt
+                    valid_tool_hits += vtc_cnt
+                else:
+                    responses = self._generate_group(p_clean)  # (group_size, T_gen)
+                    loss_masks = None
+                if isinstance(references, list) and references[i] is not None:
+                    ref = references[i]
+                elif self.reward_fn == "code" and isinstance(tests_list, list) and tests_list[i] is not None:
                     ref = tests_list[i]
                 elif isinstance(answer_nums, list) and answer_nums[i] is not None:
                     ref = answer_nums[i]
@@ -102,15 +127,18 @@ class GRPOTrainer(BaseTrainer):
                 think_char_sum += tc
                 total_comps += responses.size(0)
 
-                ref_logps = self._completion_log_probs(self.ref_model, responses, p_len)
+                ref_logps = self._completion_log_probs(self.ref_model, responses, p_len, loss_mask=loss_masks)
                 all_responses.append(responses)
+                all_loss_masks.append(loss_masks)
                 all_rewards.append(reward)
                 all_ref_logps.append(ref_logps)
                 all_prompt_lens.append(p_len)
 
         all_policy_logps = []
         for i in range(B):
-            all_policy_logps.append(self._completion_log_probs(self._unwrap_model(), all_responses[i], all_prompt_lens[i]))
+            all_policy_logps.append(
+                self._completion_log_probs(self._unwrap_model(), all_responses[i], all_prompt_lens[i], loss_mask=all_loss_masks[i])
+            )
 
         rewards_t = torch.stack(all_rewards)            # (B, group_size)
         policy_logps_t = torch.stack(all_policy_logps)  # (B, group_size)
@@ -145,6 +173,9 @@ class GRPOTrainer(BaseTrainer):
                 "MeanThinkLen": think_char_sum / max(total_comps, 1),
                 "KL": mean_kl,
             }
+            if self.enable_tools:
+                stats["ToolCallRate"] = tool_call_hits / max(total_comps, 1)
+                stats["ValidToolRate"] = valid_tool_hits / max(total_comps, 1)
             self._last_grpo_stats = stats
             if self.logger and (self.global_step % max(1, self.log_interval) == 0):
                 for k, v in stats.items():
@@ -200,7 +231,89 @@ class GRPOTrainer(BaseTrainer):
     def _decode(self, token_ids):
         return self.dataset_output.tokenizer.decode(token_ids.tolist()) if self.dataset_output.tokenizer else ""
 
-    def _completion_log_probs(self, model, input_ids, prompt_len: int):
+    def _generate_group_with_tools(self, prompt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        """Multi-turn rollout executing `<tool_call>` via `self.tool_registry`.
+        Returns (padded_seqs, loss_masks, tool_call_hits, valid_tool_hits) where
+        loss_masks=1.0 strictly on model-generated tokens and 0.0 on prompt, pad, and `<tool_response>` tokens.
+        """
+        from transformer_impl.agents.protocol import TOOL_CALL_CLOSE, format_tool_response, parse_tool_calls
+
+        base_m = self._unwrap_model()
+        base_m.eval()
+        eos_id = getattr(self.tokenizer, "eos_token_id", None) or self.pad_token_id
+        max_ctx = min(2048, self.cfg.model.position.max_len)
+        valid_names = set(self.tool_registry.list_names())
+        per_turn_budget = max(16, self.max_gen_length // max(1, self.max_tool_calls))
+
+        prompt_ids = prompt[0].tolist()
+        seqs: list[list[int]] = []
+        masks: list[list[float]] = []
+        tc_hits = 0
+        valid_hits = 0
+
+        for _ in range(self.group_size):
+            cur_ids = list(prompt_ids)
+            cur_mask = [0.0] * len(prompt_ids)
+            called_any = False
+            all_valid = True
+            for turn in range(self.max_tool_calls + 1):
+                cond = cur_ids[-(max_ctx - 8):] if len(cur_ids) >= max_ctx else cur_ids
+                inp = torch.tensor([cond], dtype=torch.long, device=self.device)
+                budget = min(per_turn_budget, max(4, max_ctx - inp.size(1)))
+                with torch.no_grad():
+                    out = base_m.generate(
+                        inp, max_new_tokens=budget, temperature=0.8, top_p=0.95,
+                        eos_token_id=eos_id, device=self.device, use_cache=True,
+                    )
+                new_ids = out[0, inp.size(1):].tolist()
+                if not new_ids:
+                    break
+                turn_text = self._decode(torch.tensor(new_ids))
+                if TOOL_CALL_CLOSE in turn_text and turn < self.max_tool_calls:
+                    end_idx = turn_text.index(TOOL_CALL_CLOSE) + len(TOOL_CALL_CLOSE)
+                    trimmed = turn_text[:end_idx]
+                    calls = parse_tool_calls(trimmed)
+                    trimmed_ids = self.tokenizer.encode(trimmed) if self.tokenizer else new_ids
+                    cur_ids.extend(trimmed_ids)
+                    cur_mask.extend([1.0] * len(trimmed_ids))
+                    if calls:
+                        called_any = True
+                        tc = calls[-1]
+                        if tc["name"] not in valid_names:
+                            all_valid = False
+                        result = self.tool_registry.execute(tc["name"], tc["arguments"])
+                        resp_text = "\n" + format_tool_response(tc["name"], result) + "\n"
+                        resp_ids = self.tokenizer.encode(resp_text) if self.tokenizer else []
+                        # Environment tokens are strictly masked out (0.0) from policy gradient!
+                        cur_ids.extend(resp_ids)
+                        cur_mask.extend([0.0] * len(resp_ids))
+                        if len(cur_ids) >= max_ctx - 4:
+                            break
+                        continue
+                cur_ids.extend(new_ids)
+                cur_mask.extend([1.0] * len(new_ids))
+                break
+
+            if called_any:
+                tc_hits += 1
+                if all_valid:
+                    valid_hits += 1
+            seqs.append(cur_ids[:max_ctx])
+            masks.append(cur_mask[:max_ctx])
+
+        base_m.train()
+        max_len = max(len(s) for s in seqs)
+        pad_id = self.pad_token_id if self.pad_token_id is not None else 0
+        padded_seqs = [s + [pad_id] * (max_len - len(s)) for s in seqs]
+        padded_masks = [m + [0.0] * (max_len - len(m)) for m in masks]
+        return (
+            torch.tensor(padded_seqs, dtype=torch.long, device=self.device),
+            torch.tensor(padded_masks, dtype=torch.float32, device=self.device),
+            tc_hits,
+            valid_hits,
+        )
+
+    def _completion_log_probs(self, model, input_ids, prompt_len: int, loss_mask: torch.Tensor | None = None):
         was_training = model.training
         model.eval()
         mask = model.generate_causal_mask(input_ids.size(1), self.device)
@@ -208,6 +321,13 @@ class GRPOTrainer(BaseTrainer):
             logits = model(input_ids, mask=mask)
         if was_training:
             model.train()
+        if loss_mask is not None:
+            log_probs = torch.log_softmax(logits[:, :-1].float(), dim=-1)
+            targets = input_ids[:, 1:]
+            gathered = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+            m = loss_mask[:, 1:].to(device=gathered.device, dtype=gathered.dtype)
+            denom = m.sum(dim=-1).clamp_min(1.0)
+            return (gathered * m).sum(dim=-1) / denom
         start = max(0, prompt_len - 1)
         log_probs = torch.log_softmax(logits[:, start:-1].float(), dim=-1)
         targets = input_ids[:, start + 1:]
@@ -218,7 +338,10 @@ class GRPOTrainer(BaseTrainer):
     def eval_extra_metrics(self, test_data) -> dict[str, float]:
         if not test_data or not isinstance(test_data[0], dict) or self.tokenizer is None:
             return {}
-        samples = [x for x in test_data if x.get("answer_num")][:self.eval_reasoning_samples]
+        samples = [
+            x for x in test_data
+            if x.get("reference") is not None or x.get("answer_num")
+        ][:self.eval_reasoning_samples]
         if not samples:
             return {}
         eos_id = getattr(self.tokenizer, "eos_token_id", None) or self.pad_token_id
@@ -234,7 +357,8 @@ class GRPOTrainer(BaseTrainer):
                     eos_token_id=eos_id, device=self.device, use_cache=True,
                 )
                 comp = self._decode(out[0, inp.size(1):])
-                r = float(self.verifier.verify(comp, reference=item["answer_num"]))
+                ref = item["reference"] if item.get("reference") is not None else item["answer_num"]
+                r = float(self.verifier.verify(comp, reference=ref))
                 total_r += r
                 if r >= 0.8:
                     passed += 1
@@ -263,7 +387,7 @@ class GRPOTrainer(BaseTrainer):
             )
         comp = self._decode(out[0, inp.size(1):])
         q = item.get("question", "")
-        ref = item.get("answer_num", "")
+        ref = item.get("reference") if item.get("reference") is not None else item.get("answer_num", "")
         return f"**Question**: {q}\n**Expected**: {ref}\n**GRPO Output**:\n{comp}"
 
     def eval_step(self, batch):

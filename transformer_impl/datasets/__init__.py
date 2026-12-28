@@ -17,6 +17,10 @@ DATASET_CATEGORIES = {
     "Alignment / Preference": [
         "ultrafeedback", "hh_rlhf", "orca_dpo", "helpsteer2", "dpo_chatgpt_bilingual",
     ],
+    "Cybersecurity": [
+        "pretrain_cybersec", "sft_cybersec", "dpo_cybersec", "grpo_cybersec",
+        "sft_cyber_agent", "dpo_cyber_agent", "grpo_cyber_agent",
+    ],
 }
 
 
@@ -54,5 +58,16 @@ from .chatgpt_bilingual import (
     PretrainChatGPTBilingualPreparer,
     SFTChatGPTBilingualPreparer,
     DPOChatGPTBilingualPreparer,
+)
+from .cybersecurity import (
+    PretrainCyberSecPreparer,
+    SFTCyberSecPreparer,
+    DPOCyberSecPreparer,
+    GRPOCyberSecPreparer,
+)
+from .cyber_agent import (
+    SFTCyberAgentPreparer,
+    DPOCyberAgentPreparer,
+    GRPOCyberAgentPreparer,
 )
 from . import catalog_extra  # registers 19 additional open-source datasets

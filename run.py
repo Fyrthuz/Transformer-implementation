@@ -24,7 +24,25 @@ from transformer_impl.norm import NORM_REGISTRY, RMSNorm
 from transformer_impl.verifiers import VERIFIER_REGISTRY
 from transformer_impl.datasets import DATASET_REGISTRY
 
-from transformer_impl.trainers import PreTrainer, SFTTrainer, RewardModelTrainer, DPOTrainer, PPOTrainer, GRPOTrainer
+from transformer_impl.trainers import PreTrainer, SFTTrainer, RewardModelTrainer, DPOTrainer, PPOTrainer, GRPOTrainer, DistillTrainer
+
+
+def _build_dataset_cfg(cfg):
+    return {
+        'tokenization': cfg.dataset.tokenization,
+        'max_seq_len': cfg.dataset.max_seq_len,
+        'train_stride': cfg.dataset.train_stride,
+        'vocab_size': cfg.dataset.vocab_size,
+        'cache_dir': cfg.dataset.cache_dir,
+        'max_train_chunks': cfg.dataset.max_train_chunks,
+        'max_test_chunks': cfg.dataset.max_test_chunks,
+        'packing': getattr(cfg.dataset, 'packing', False),
+        'path': getattr(cfg.dataset, 'path', None),
+        'tokenizer_path': getattr(cfg.dataset, 'tokenizer_path', None),
+        'extra_jsonl_path': getattr(cfg.dataset, 'extra_jsonl_path', None),
+        'offline_only': getattr(cfg.dataset, 'offline_only', False),
+        'seed': getattr(cfg, 'seed', 42),
+    }
 
 
 def initialize_weights(m, d_model):
@@ -60,17 +78,7 @@ def cmd_train(args):
     print(f"{'='*60}\n")
 
     dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
-    dataset_cfg = {
-        'tokenization': cfg.dataset.tokenization,
-        'max_seq_len': cfg.dataset.max_seq_len,
-        'train_stride': cfg.dataset.train_stride,
-        'vocab_size': cfg.dataset.vocab_size,
-        'cache_dir': cfg.dataset.cache_dir,
-        'max_train_chunks': cfg.dataset.max_train_chunks,
-        'max_test_chunks': cfg.dataset.max_test_chunks,
-        'packing': getattr(cfg.dataset, 'packing', False),
-    }
-    dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
+    dataset_output = dataset_preparer_cls().prepare(_build_dataset_cfg(cfg))
 
     cfg_model = cfg.model
     cfg_model_dict = {
@@ -133,7 +141,20 @@ def cmd_generate(args):
         print("Warning: no model path provided or file not found. Using random weights.")
 
     model.eval()
-    if getattr(args, "reasoning", False):
+    if getattr(args, "tools", False):
+        from transformer_impl.agents import AgentLoop, get_tool_pack
+        reg = get_tool_pack(getattr(args, "tool_pack", "cyber"))
+        prompt = args.prompt
+        if "Tools:" not in prompt:
+            prompt = f"System: {reg.format_system_prompt()}\n{prompt}"
+        loop = AgentLoop(
+            model, tokenizer, registry=reg, device=device,
+            max_turns=getattr(args, "max_tool_calls", 3) + 1,
+            max_new_tokens_per_turn=args.max_chars,
+        )
+        trace = loop.run(prompt, temperature=args.temperature, top_p=getattr(args, "top_p", None), num_loops=getattr(args, "num_loops", None))
+        print(f"--- Agent Trace ({trace.num_turns} turns, {len(trace.tool_calls)} tool calls) ---\n{trace.full_text}\n--- Final Answer ---\n{trace.final_answer}")
+    elif getattr(args, "reasoning", False):
         from transformer_impl.inference import ReasoningGenerator
         rg = ReasoningGenerator(model, tokenizer, device=device)
         if getattr(args, "best_of_n", 1) > 1:
@@ -183,17 +204,7 @@ def cmd_generate(args):
 
 def _setup_model_and_data(args, cfg, device):
     dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
-    dataset_cfg = {
-        'tokenization': cfg.dataset.tokenization,
-        'max_seq_len': cfg.dataset.max_seq_len,
-        'train_stride': cfg.dataset.train_stride,
-        'vocab_size': cfg.dataset.vocab_size,
-        'cache_dir': cfg.dataset.cache_dir,
-        'max_train_chunks': cfg.dataset.max_train_chunks,
-        'max_test_chunks': cfg.dataset.max_test_chunks,
-        'packing': getattr(cfg.dataset, 'packing', False),
-    }
-    dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
+    dataset_output = dataset_preparer_cls().prepare(_build_dataset_cfg(cfg))
     model = Transformer(cfg, dataset_output.vocab_size).to(device)
     model.apply(lambda m: initialize_weights(m, cfg.model.d_model))
     return model, dataset_output
@@ -260,6 +271,112 @@ def cmd_ppo(args):
 def cmd_grpo(args):
     from transformer_impl.trainers import GRPOTrainer
     cmd_stage_train('grpo', GRPOTrainer, args)
+
+
+def cmd_distill(args):
+    from transformer_impl.trainers import DistillTrainer
+    cmd_stage_train('distill', DistillTrainer, args)
+
+
+def cmd_precompute_logits(args):
+    from transformer_impl.distillation import precompute_teacher_topk_logits
+    overrides = parse_cli_overrides(args.overrides)
+    cfg = config_from_cli(args.config, overrides)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
+    ds = dataset_preparer_cls().prepare(_build_dataset_cfg(cfg))
+    teacher_cfg = config_from_cli(args.teacher_config, overrides) if args.teacher_config else cfg
+    teacher = Transformer(teacher_cfg, ds.vocab_size).to(device)
+    if args.teacher_path and os.path.exists(args.teacher_path):
+        _load_model(args.teacher_path, teacher, device)
+    else:
+        raise FileNotFoundError(f"Teacher checkpoint not found: {args.teacher_path}")
+    amp_dtype = torch.bfloat16 if device.type == 'cuda' else None
+    precompute_teacher_topk_logits(
+        teacher,
+        ds.train_data,
+        pad_token_id=ds.pad_token_id,
+        top_k=args.top_k,
+        batch_size=args.batch_size,
+        device=device,
+        amp_dtype=amp_dtype,
+        teacher_num_loops=args.teacher_num_loops,
+        test_items=ds.test_data,
+        max_samples=args.max_samples,
+        output_path=args.output,
+    )
+
+
+def cmd_build_cve_index(args):
+    from transformer_impl.agents.cve_store import build_cve_sqlite_index
+    info = build_cve_sqlite_index(output_path=args.output, limit=args.limit, batch_size=args.batch_size)
+    print(f"\nCVE SQLite index ready: {info}\n")
+
+
+def cmd_prepare_dataset(args):
+    overrides = parse_cli_overrides(args.overrides)
+    cfg = config_from_cli(args.config, overrides)
+    preparer = get_dataset_preparer(cfg.dataset.name)()
+    ds = preparer.prepare(_build_dataset_cfg(cfg))
+    n_train = len(ds.train_data)
+    n_test = len(ds.test_data)
+    toks = n_train * cfg.dataset.max_seq_len
+    print(
+        f"\nPrepared dataset '{cfg.dataset.name}': train={n_train:,}, test={n_test:,}, "
+        f"vocab={ds.vocab_size:,}, max_seq_len={cfg.dataset.max_seq_len}, "
+        f"approx_train_tokens={toks / 1e6:.2f}M\n"
+    )
+
+
+def cmd_fetch_hackerone(args):
+    from transformer_impl.datasets.hackerone_api import HackerOnePublicFetcher
+    fetcher = HackerOnePublicFetcher(delay_seconds=args.delay)
+    records, report = fetcher.fetch_and_sanitize(
+        limit=args.limit,
+        query_string=args.query,
+        output_path=args.output,
+    )
+    print(f"\nFetched & sanitized {len(records)} live HackerOne reports ({report.summary()})\n")
+
+
+def cmd_distill_data(args):
+    import random as _random
+    from transformer_impl.distillation import TeacherSyntheticGenerator
+    from transformer_impl.datasets.cybersecurity import _gen_verifiable_cyber_item
+    from transformer_impl.verifiers import get_verifier
+
+    rng = _random.Random(args.seed)
+    gen = TeacherSyntheticGenerator(
+        base_url=args.endpoint,
+        model=args.model,
+        api_key=args.api_key,
+        temperature=args.temperature,
+        dry_run=args.dry_run,
+    )
+    if args.task == "cyber_agent":
+        from transformer_impl.datasets.cyber_agent import _gen_agent_scenario
+        seeds = [_gen_agent_scenario(rng, i) for i in range(args.samples)]
+        verifier = get_verifier("cyber_agent") if args.verify else None
+        gen.generate_agent_dataset(
+            seeds, verifier=verifier, min_score=args.min_score, output_path=args.output
+        )
+        return
+
+    seeds = [_gen_verifiable_cyber_item(rng, i) for i in range(args.samples)]
+    for s in seeds:
+        s["question"] = s["prompt"]
+    verifier = get_verifier("cyber") if args.verify else None
+    if args.task == "cyber_dpo":
+        gen.generate_dpo_dataset(seeds, verifier=verifier, output_path=args.output)
+    else:
+        gen.generate_sft_dataset(
+            seeds,
+            task=args.task,
+            verifier=verifier,
+            min_score=args.min_score,
+            samples_per_prompt=args.samples_per_prompt,
+            output_path=args.output,
+        )
 
 
 def cmd_quantize(args):
@@ -402,17 +519,7 @@ def cmd_pipeline(args):
         torch.manual_seed(cfg.seed)
 
         dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
-        dataset_cfg = {
-            'tokenization': cfg.dataset.tokenization,
-            'max_seq_len': cfg.dataset.max_seq_len,
-            'train_stride': cfg.dataset.train_stride,
-            'vocab_size': cfg.dataset.vocab_size,
-            'cache_dir': cfg.dataset.cache_dir,
-            'max_train_chunks': cfg.dataset.max_train_chunks,
-            'max_test_chunks': cfg.dataset.max_test_chunks,
-            'packing': getattr(cfg.dataset, 'packing', False),
-        }
-        dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
+        dataset_output = dataset_preparer_cls().prepare(_build_dataset_cfg(cfg))
 
         if model is None:
             model = Transformer(cfg, dataset_output.vocab_size).to(device)
@@ -435,6 +542,7 @@ def cmd_pipeline(args):
         trainer_map = {
             'pretrain': PreTrainer,
             'sft': SFTTrainer,
+            'distill': DistillTrainer,
             'reward_model': RewardModelTrainer,
             'dpo': DPOTrainer,
             'ppo': PPOTrainer,
@@ -628,6 +736,11 @@ def cmd_list(args):
     for name in sorted(VERIFIER_REGISTRY.keys()):
         print(f"  - {name}")
 
+    from transformer_impl.agents import TOOL_PACK_REGISTRY
+    print("\nAvailable Tool Packs:")
+    for name in sorted(TOOL_PACK_REGISTRY.keys()):
+        print(f"  - {name}")
+
     print("\nAvailable Architectures: standard, looped (fixed | act | ponder), hybrid (layer_pattern)")
     print("Available Residuals: standard, mhc (Manifold-Constrained Hyper-Connections)")
     print("Available PEFT Methods: lora, dora, qlora (NF4)")
@@ -679,6 +792,9 @@ def main():
     gen_parser.add_argument('--min-think-tokens', type=int, default=0, help='Min thinking tokens (budget forcing)')
     gen_parser.add_argument('--max-think-tokens', type=int, default=128, help='Max thinking tokens (budget forcing)')
     gen_parser.add_argument('--best-of-n', type=int, default=1, help='Self-consistency majority vote over N traces')
+    gen_parser.add_argument('--tools', action='store_true', help='Enable multi-turn defensive cybersecurity AgentLoop tools')
+    gen_parser.add_argument('--tool-pack', type=str, default='cyber', help='Registered tool pack name from TOOL_PACK_REGISTRY')
+    gen_parser.add_argument('--max-tool-calls', type=int, default=3, help='Max tool calls when --tools is enabled')
     gen_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
 
     _add_stage_parser('pretrain', 'Pre-training from scratch on large corpus')
@@ -687,6 +803,47 @@ def main():
     _add_stage_parser('dpo', 'Direct Preference Optimization alignment')
     _add_stage_parser('ppo', 'PPO alignment with reward model')
     _add_stage_parser('grpo', 'Group Relative Policy Optimization for reasoning')
+    _add_stage_parser('distill', 'White-box Knowledge Distillation (local, offline_logits, hf)')
+
+    pl_parser = subparsers.add_parser('precompute_logits', help='Precompute offline top-K teacher logits')
+    pl_parser.add_argument('-c', '--config', type=str, required=True, help='Student/dataset YAML config')
+    pl_parser.add_argument('--teacher-config', type=str, default=None, help='Optional teacher YAML config')
+    pl_parser.add_argument('--teacher-path', type=str, required=True, help='Path to teacher checkpoint')
+    pl_parser.add_argument('--top-k', type=int, default=64)
+    pl_parser.add_argument('--batch-size', type=int, default=8)
+    pl_parser.add_argument('--max-samples', type=int, default=512)
+    pl_parser.add_argument('--teacher-num-loops', type=int, default=None)
+    pl_parser.add_argument('-o', '--output', type=str, default='data/teacher_topk_logits.pt')
+    pl_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
+
+    dd_parser = subparsers.add_parser('distill_data', help='Generate black-box/CoT distilled JSONL via OpenAI-compatible teacher')
+    dd_parser.add_argument('--endpoint', type=str, default='http://localhost:11434/v1')
+    dd_parser.add_argument('--model', type=str, default='qwen2.5:14b')
+    dd_parser.add_argument('--api-key', type=str, default=None)
+    dd_parser.add_argument('--task', choices=['cyber_cot', 'cyber_sft', 'cyber_dpo', 'cyber_agent'], default='cyber_cot')
+    dd_parser.add_argument('--samples', type=int, default=100)
+    dd_parser.add_argument('--samples-per-prompt', type=int, default=2)
+    dd_parser.add_argument('--min-score', type=float, default=0.8)
+    dd_parser.add_argument('--temperature', type=float, default=0.4)
+    dd_parser.add_argument('--verify', action='store_true', help='Enable CyberTaskVerifier rejection sampling')
+    dd_parser.add_argument('--dry-run', action='store_true', help='Use deterministic offline mock responses')
+    dd_parser.add_argument('--seed', type=int, default=42)
+    dd_parser.add_argument('-o', '--output', type=str, default='data/cyber_distilled.jsonl')
+
+    cve_parser = subparsers.add_parser('build_cve_index', help='Build local SQLite index of NVD CVE/CVSS/CWE records')
+    cve_parser.add_argument('-o', '--output', type=str, default='data/cve_index.sqlite')
+    cve_parser.add_argument('--limit', type=int, default=None)
+    cve_parser.add_argument('--batch-size', type=int, default=5000)
+
+    pd_parser = subparsers.add_parser('prepare_dataset', help='Pre-parse and cache a registered dataset to disk')
+    pd_parser.add_argument('-c', '--config', type=str, required=True, help='Path to YAML config file')
+    pd_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
+
+    h1_parser = subparsers.add_parser('fetch_hackerone', help='Politely fetch & sanitize recent public HackerOne reports')
+    h1_parser.add_argument('--limit', type=int, default=50)
+    h1_parser.add_argument('--query', type=str, default='disclosed:true')
+    h1_parser.add_argument('--delay', type=float, default=0.35)
+    h1_parser.add_argument('-o', '--output', type=str, default='data/hackerone_live_sanitized.jsonl')
 
     q_parser = subparsers.add_parser('quantize', help='Quantize a model checkpoint (RTN, AWQ, GPTQ)')
     q_parser.add_argument('-c', '--config', type=str, required=True, help='Path to YAML config file')
@@ -743,6 +900,18 @@ def main():
         cmd_ppo(args)
     elif args.command == 'grpo':
         cmd_grpo(args)
+    elif args.command == 'distill':
+        cmd_distill(args)
+    elif args.command == 'precompute_logits':
+        cmd_precompute_logits(args)
+    elif args.command == 'distill_data':
+        cmd_distill_data(args)
+    elif args.command == 'build_cve_index':
+        cmd_build_cve_index(args)
+    elif args.command == 'prepare_dataset':
+        cmd_prepare_dataset(args)
+    elif args.command == 'fetch_hackerone':
+        cmd_fetch_hackerone(args)
     elif args.command == 'quantize':
         cmd_quantize(args)
     elif args.command == 'serve':

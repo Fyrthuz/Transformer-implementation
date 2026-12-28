@@ -164,6 +164,125 @@ class BenchmarkEvaluator:
             texts = [x["text"] for x in ds if isinstance(x.get("text"), str) and x["text"].strip()]
             max_len = min(int(self.model.cfg.dataset.max_seq_len), int(self.model.cfg.model.position.max_len))
             return self.evaluate_perplexity(texts, max_length=max_len, stride=max(1, max_len // 2))
+        if t == "mmlu_security":
+            ds = load_dataset("cais/mmlu", "computer_security", split=f"test[:{limit}]")
+            exs = [
+                MultipleChoiceExample(prompt=f"Question: {x['question']}\nAnswer:", choices=list(x["choices"]), label=int(x["answer"]))
+                for x in ds
+            ]
+            return self.evaluate_multiple_choice(exs)
+        if t == "secqa":
+            last_exc = None
+            for subset in ("secqa_v1", "secqa_v2"):
+                try:
+                    ds = load_dataset("zefang-liu/secqa", subset, split=f"test[:{limit}]")
+                    exs = []
+                    for x in ds:
+                        choices = [str(x.get(k, "")) for k in ("A", "B", "C", "D") if k in x]
+                        ans_key = str(x.get("Answer", "")).strip().upper()
+                        if len(choices) == 4 and ans_key in ("A", "B", "C", "D"):
+                            exs.append(MultipleChoiceExample(
+                                prompt=f"Question: {x['Question']}\nAnswer:",
+                                choices=choices,
+                                label="ABCD".index(ans_key),
+                            ))
+                    return self.evaluate_multiple_choice(exs)
+                except Exception as exc:
+                    last_exc = exc
+            raise RuntimeError(f"Unable to load SecQA benchmark: {last_exc}")
+        if t == "cybermetric":
+            last_exc = None
+            for repo in ("marktrickey/CyberMetric", "tihanyin/CyberMetric"):
+                try:
+                    ds = load_dataset(repo, split="train")
+                    rows = []
+                    for x in ds:
+                        if isinstance(x.get("questions"), list):
+                            rows.extend(x["questions"])
+                        else:
+                            rows.append(x)
+                    exs = []
+                    for x in rows[:limit]:
+                        answers = x.get("answers")
+                        sol = str(x.get("solution", "")).strip().upper()
+                        if isinstance(answers, dict) and sol in answers:
+                            keys = sorted(answers.keys())
+                            exs.append(MultipleChoiceExample(
+                                prompt=f"Question: {x.get('question', '')}\nAnswer:",
+                                choices=[str(answers[k]) for k in keys],
+                                label=keys.index(sol),
+                            ))
+                    if exs:
+                        return self.evaluate_multiple_choice(exs)
+                except Exception as exc:
+                    last_exc = exc
+            raise RuntimeError(f"Unable to load CyberMetric benchmark: {last_exc}")
+        if t == "cyber_verifiable":
+            import random as _random
+            from transformer_impl.datasets.cybersecurity import _gen_verifiable_cyber_item
+            rng = _random.Random(1337)
+            raw = [_gen_verifiable_cyber_item(rng, i) for i in range(max(1, limit))]
+            exs = [GenerativeExample(prompt=it["prompt"], reference=it["reference"]) for it in raw]
+            verifier = get_verifier("cyber")
+            by_task: dict[str, list[float]] = {}
+            all_scores: list[float] = []
+            passed = 0
+            for ex in exs:
+                p_ids = self.tokenizer.encode(ex.prompt)
+                inp = torch.tensor([p_ids or [0]], dtype=torch.long, device=self.device)
+                out = self.model.generate(
+                    inp, max_new_tokens=max_new_tokens, temperature=0.0,
+                    device=self.device, use_cache=True,
+                )
+                text = self.tokenizer.decode(out[0, inp.size(1):].tolist())
+                s = float(verifier.verify(text, reference=ex.reference))
+                all_scores.append(s)
+                if s >= 1.0 - 1e-6:
+                    passed += 1
+                tt = ex.reference.get("task_type", "other") if isinstance(ex.reference, dict) else "other"
+                by_task.setdefault(tt, []).append(s)
+            res = {
+                "pass@1": passed / max(1, len(exs)),
+                "mean_score": sum(all_scores) / max(1, len(all_scores)),
+                "num_examples": float(len(exs)),
+            }
+            for tt, scs in sorted(by_task.items()):
+                res[f"score_{tt}"] = sum(scs) / len(scs)
+            return res
+        if t == "cyber_agent":
+            import random as _random
+            from transformer_impl.agents import AgentLoop, build_default_cyber_registry
+            from transformer_impl.datasets.cyber_agent import _gen_agent_scenario
+            rng = _random.Random(2026)
+            reg = build_default_cyber_registry()
+            valid_names = set(reg.list_names())
+            loop = AgentLoop(
+                self.model, self.tokenizer, registry=reg, device=self.device,
+                max_turns=3, max_new_tokens_per_turn=max_new_tokens,
+            )
+            verifier = get_verifier("cyber_agent")
+            scores: list[float] = []
+            passed = 0
+            valid_tool_runs = 0
+            tool_call_total = 0
+            for i in range(max(1, limit)):
+                sc = _gen_agent_scenario(rng, i)
+                trace = loop.run(sc["prompt"], temperature=0.0)
+                s = float(verifier.verify(trace.full_text, reference=sc["reference"]))
+                scores.append(s)
+                if s >= 0.9 - 1e-6:
+                    passed += 1
+                tool_call_total += len(trace.tool_calls)
+                if trace.tool_calls and all(c["name"] in valid_names for c in trace.tool_calls):
+                    valid_tool_runs += 1
+            n = max(1, len(scores))
+            return {
+                "pass@1": passed / n,
+                "mean_score": sum(scores) / n,
+                "tool_valid_rate": valid_tool_runs / n,
+                "avg_tool_calls": tool_call_total / n,
+                "num_examples": float(len(scores)),
+            }
 
         raise ValueError(f"Unsupported benchmark task: {task_name}")
 

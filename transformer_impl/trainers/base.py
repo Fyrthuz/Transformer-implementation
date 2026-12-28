@@ -146,7 +146,7 @@ class BaseTrainer:
         return m
 
     def _get_stage_cfg(self):
-        for key in ['pretrain', 'sft', 'dpo', 'ppo', 'grpo']:
+        for key in ['pretrain', 'sft', 'distill', 'dpo', 'ppo', 'grpo']:
             sc = getattr(self.cfg, key, None)
             if sc and getattr(sc, 'enabled', False):
                 return sc
@@ -195,7 +195,45 @@ class BaseTrainer:
             result = {}
             for key in batch[0]:
                 values = [item[key] for item in batch]
-                if isinstance(values[0], (list, tuple)):
+                if isinstance(values[0], torch.Tensor):
+                    if all(v.shape == values[0].shape for v in values):
+                        result[key] = torch.stack(values)
+                    elif values[0].ndim == 1:
+                        max_len = max(v.size(0) for v in values)
+                        pad_val = -100 if key == 'labels' else (0 if key in ('teacher_topk_ids', 'teacher_topk_vals') else self.pad_token_id)
+                        padded = []
+                        for v in values:
+                            if v.size(0) < max_len:
+                                pad_t = torch.full((max_len - v.size(0),), pad_val, dtype=v.dtype)
+                                v = torch.cat([v, pad_t], dim=0)
+                            padded.append(v)
+                        result[key] = torch.stack(padded)
+                    elif values[0].ndim == 2:
+                        max_t = max(v.size(0) for v in values)
+                        k_dim = values[0].size(1)
+                        pad_val = 0
+                        padded = []
+                        for v in values:
+                            if v.size(0) < max_t:
+                                pad_t = torch.full((max_t - v.size(0), k_dim), pad_val, dtype=v.dtype)
+                                v = torch.cat([v, pad_t], dim=0)
+                            padded.append(v)
+                        result[key] = torch.stack(padded)
+                    else:
+                        result[key] = values
+                elif isinstance(values[0], (list, tuple)) and values[0] and isinstance(values[0][0], (list, tuple)):
+                    # Nested 2D list such as (T, K) top-K logits/indices
+                    max_t = max(len(v) for v in values)
+                    k_dim = len(values[0][0])
+                    dtype = torch.float32 if key == 'teacher_topk_vals' else torch.long
+                    padded = []
+                    for v in values:
+                        rows = [list(r) for r in v[:max_t]]
+                        if len(rows) < max_t:
+                            rows.extend([[0] * k_dim for _ in range(max_t - len(rows))])
+                        padded.append(rows)
+                    result[key] = torch.tensor(padded, dtype=dtype)
+                elif isinstance(values[0], (list, tuple)):
                     max_len = max(len(v) for v in values)
                     pad_val = -100 if key == 'labels' else self.pad_token_id
                     padded = []
@@ -428,6 +466,10 @@ class BaseTrainer:
         self.logger = None
         if hasattr(self, 'ref_model'):
             del self.ref_model
+        if hasattr(self, 'teacher_model') and self.teacher_model is not None:
+            del self.teacher_model
+        if hasattr(self, 'hidden_projector') and self.hidden_projector is not None:
+            del self.hidden_projector
         self.model = self.model.cpu()
         torch.cuda.empty_cache()
 

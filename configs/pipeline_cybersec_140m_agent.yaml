@@ -1,0 +1,11 @@
+name: cybersec_140m_agent
+stages:
+  - name: Stage 1 — Agentic Multi-Turn SFT (8 read-only tools + environment-masked labels)
+    command: sft
+    config: configs/cybersec_140m_agent_sft.yaml
+  - name: Stage 2 — Agentic DPO (valid tool use vs hallucinated/malformed/spurious calls)
+    command: dpo
+    config: configs/cybersec_140m_agent_dpo.yaml
+  - name: Stage 3 — Multi-Turn Environment-Masked GRPO-R1 (cyber_agent verifier)
+    command: grpo
+    config: configs/cybersec_140m_agent_grpo.yaml
