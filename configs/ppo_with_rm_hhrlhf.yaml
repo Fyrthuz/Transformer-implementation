@@ -1,0 +1,46 @@
+name: ppo_with_rm_hhrlhf
+model:
+  d_model: 256
+  num_layers: 6
+  dropout: 0.1
+  norm_type: rmsnorm
+  attention:
+    type: gqa
+    num_heads: 8
+    num_kv_heads: 2
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+dataset:
+  name: hh_rlhf
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+ppo:
+  enabled: true
+  kl_coef: 0.02
+  clip_range: 0.2
+  vf_coef: 0.5
+  max_gen_length: 128
+  reward_model_path: runs/rm_ultrafeedback/checkpoints/best_reward_model.pt
+  gamma: 1.0
+  gae_lambda: 0.95
+  normalize_rewards: true
+  warmup_steps: 50
+  max_steps: 5000
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 500
+  eval_steps: 500
+training:
+  batch_size: 4
+  learning_rate: 0.000002
+  weight_decay: 0.0
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+seed: 42

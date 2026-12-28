@@ -23,10 +23,43 @@ def main():
                         help='Dataset name (default: from config)')
     parser.add_argument('--samples', type=int, default=200,
                         help='Number of test samples to evaluate (default: 200)')
+    parser.add_argument('--tokenizer', type=str, default=None,
+                        help='Optional path to cached BPE tokenizer JSON')
+    parser.add_argument('--wikitext-ppl', action='store_true',
+                        help='Evaluate strided WikiText-2 Token PPL, Word PPL & BPB vs GPT-2/GPT-3')
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     cfg = config_from_yaml(args.config)
+
+    if args.wikitext_ppl:
+        from transformer_impl.datasets.tokenizer import BPETokenizer
+        from transformer_impl.eval import BenchmarkEvaluator, GPT_WIKITEXT_BASELINES
+        tok_path = args.tokenizer or os.path.join(
+            cfg.dataset.cache_dir, f"{cfg.dataset.name}_v{cfg.dataset.vocab_size}_bpe.json"
+        )
+        tokenizer = BPETokenizer(path=tok_path)
+        model = Transformer(cfg, tokenizer.vocab_size).to(device)
+        load_checkpoint_with_adaptation(args.model_path, model, device)
+        params = sum(p.numel() for p in model.parameters())
+        ev = BenchmarkEvaluator(model, tokenizer, device=device)
+        res = ev.run_task("wikitext2_ppl")
+        print(f"\n{'='*65}")
+        print(f"  WikiText-2 Test PPL — {cfg.name} ({params/1e6:.2f}M params)")
+        print(f"{'='*65}")
+        print(f"  Token NLL:  {res['token_nll']:.4f}")
+        print(f"  Token PPL:  {res['token_ppl']:.2f}")
+        print(f"  Word PPL:   {res['word_ppl']:.2f}")
+        print(f"  BPB:        {res['bpb']:.4f}")
+        print(f"  Scored:     {int(res['num_tokens']):,} tokens | {int(res['num_words']):,} words")
+        print(f"{'-'*65}")
+        print(f"  Reference Baselines (Zero-Shot Word PPL on WikiText-2):")
+        for b in GPT_WIKITEXT_BASELINES:
+            val = f"{b['wt2_word_ppl']:.2f}" if b['wt2_word_ppl'] is not None else b.get('note', 'N/A')
+            print(f"    {b['model']:<14s} ({b['params']:<4s}, {b['train_tokens']}): {val}")
+        print(f"{'='*65}\n")
+        return
+
     dataset_name = args.dataset or cfg.dataset.name
 
     preparer = get_dataset_preparer(dataset_name)()

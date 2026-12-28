@@ -1,0 +1,62 @@
+name: reasoning_sft_openr1
+model:
+  d_model: 256
+  num_layers: 4
+  dropout: 0.1
+  norm_type: rmsnorm
+  architecture: looped
+  mtp_num_heads: 2
+  looped:
+    prelude_layers: 1
+    core_layers: 2
+    coda_layers: 1
+    num_loops: 3
+    halting_type: act
+    input_injection: gated
+    step_embedding: true
+  attention:
+    type: mla
+    num_heads: 4
+    kv_lora_rank: 48
+    q_lora_rank: 64
+    qk_rope_head_dim: 16
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+  layer_pattern:
+    - attention: {type: mamba2, headdim: 32, chunk_size: 32}
+      ffn: {type: swiglu, d_ff: 768}
+    - attention: {type: mamba2, headdim: 32, chunk_size: 32}
+      ffn: {type: deepseek_moe, d_ff: 512, num_experts: 8, top_k: 2, num_shared_experts: 1}
+    - attention: {type: mla, num_heads: 4, kv_lora_rank: 48, qk_rope_head_dim: 16}
+      ffn: {type: deepseek_moe, d_ff: 512, num_experts: 8, top_k: 2, num_shared_experts: 1}
+    - attention: {type: mla, num_heads: 4, kv_lora_rank: 48, qk_rope_head_dim: 16}
+      ffn: {type: swiglu, d_ff: 768}
+dataset:
+  name: openr1_math
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 1024
+  max_train_chunks: 10000
+sft:
+  enabled: true
+  loss_on_response_only: true
+  warmup_steps: 200
+  max_steps: 5000
+  gradient_accumulation_steps: 4
+  mixed_precision: bf16
+  logging: tensorboard
+  log_interval: 10
+  save_steps: 500
+  eval_steps: 500
+training:
+  batch_size: 8
+  learning_rate: 0.0002
+  weight_decay: 0.05
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+seed: 42

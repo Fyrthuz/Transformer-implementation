@@ -1,0 +1,14 @@
+name: chatgpt_140m_bilingual
+stages:
+  - name: Stage 1 — Bilingual Pre-training (FineWeb-Edu + Wiki EN/ES + Cosmopedia + WT-103, 153.6M tok)
+    command: pretrain
+    config: configs/chatgpt_140m_bilingual_pretrain.yaml
+  - name: Stage 2 — Bilingual Chat + World Fact QA + TIR Reasoning Curriculum SFT (40K examples, packed)
+    command: sft
+    config: configs/chatgpt_140m_bilingual_sft.yaml
+  - name: Stage 3 — Preference Alignment DPO (UltraFeedback)
+    command: dpo
+    config: configs/chatgpt_140m_bilingual_dpo.yaml
+  - name: Stage 4 — Verifiable Process-Reward GRPO-R1 (120 steps, group=6)
+    command: grpo
+    config: configs/chatgpt_140m_bilingual_grpo.yaml

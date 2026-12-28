@@ -1,0 +1,11 @@
+name: chatgpt_demo_50m_mhc
+stages:
+  - name: Stage 1 — Diverse Pre-training (Cosmopedia + WikiText-103 + TinyStories, ~23M tok)
+    command: pretrain
+    config: configs/chatgpt_demo_50m_pretrain.yaml
+  - name: Stage 2 — Diverse Multi-Turn Chatbot + Reasoning SFT (UltraChat + Alpaca + Dolly + GSM8K + Synth)
+    command: sft
+    config: configs/chatgpt_demo_50m_sft.yaml
+  - name: Stage 3 — GRPO-R1 Verifiable Reasoning Polish
+    command: grpo
+    config: configs/chatgpt_demo_50m_grpo.yaml

@@ -4,7 +4,7 @@ from . import register_position
 
 @register_position("sinusoidal")
 class SinusoidalEncoding(torch.nn.Module):
-    def __init__(self, d_model, dropout=0.1, max_len=5000):
+    def __init__(self, d_model, dropout=0.1, max_len=5000, **kwargs):
         super().__init__()
         self.dropout = torch.nn.Dropout(p=dropout)
         pe = torch.zeros(max_len, d_model)
@@ -14,5 +14,5 @@ class SinusoidalEncoding(torch.nn.Module):
         pe[:, 1::2] = torch.cos(position * div_term)
         self.register_buffer('pe', pe.unsqueeze(0))
 
-    def forward(self, x):
-        return self.dropout(x + self.pe[:, :x.size(1)])
+    def forward(self, x, position_offset: int = 0):
+        return self.dropout(x + self.pe[:, position_offset:position_offset + x.size(1)])

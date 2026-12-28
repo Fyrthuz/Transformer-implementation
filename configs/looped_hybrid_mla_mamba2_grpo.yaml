@@ -1,0 +1,129 @@
+name: looped_hybrid_mla_mamba2_grpo
+model:
+  d_model: 192
+  num_layers: 4
+  dropout: 0.05
+  norm_type: rmsnorm
+  norm_placement: pre
+  architecture: looped
+  mtp_num_heads: 1
+  mtp_loss_coef: 0.2
+  looped:
+    prelude_layers: 1
+    core_layers: 2
+    coda_layers: 1
+    num_loops: 3
+    halting_type: act
+    act_threshold: 0.99
+    ponder_cost_coef: 0.005
+    input_injection: gated
+    step_embedding: true
+    bptt_steps: 2
+  attention:
+    type: mla
+    num_heads: 4
+    kv_lora_rank: 48
+    q_lora_rank: 64
+    qk_rope_head_dim: 16
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 512
+  position:
+    type: rope
+    max_len: 512
+    rope_theta: 10000.0
+    apply_to_qk: true
+  layer_pattern:
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 32
+        chunk_size: 32
+      ffn:
+        type: swiglu
+        d_ff: 512
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 32
+        chunk_size: 32
+      ffn:
+        type: deepseek_moe
+        d_ff: 384
+        num_experts: 4
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+        bias_update_speed: 0.002
+        router_z_loss_coef: 0.001
+    - attention:
+        type: mla
+        num_heads: 4
+        kv_lora_rank: 48
+        q_lora_rank: 64
+        qk_rope_head_dim: 16
+        use_flash_attention: true
+      ffn:
+        type: deepseek_moe
+        d_ff: 384
+        num_experts: 4
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+        bias_update_speed: 0.002
+        router_z_loss_coef: 0.001
+    - attention:
+        type: mla
+        num_heads: 4
+        kv_lora_rank: 48
+        q_lora_rank: 64
+        qk_rope_head_dim: 16
+        use_flash_attention: true
+      ffn:
+        type: swiglu
+        d_ff: 512
+dataset:
+  name: reasoning_synth
+  tokenization: bpe
+  vocab_size: 512
+  max_seq_len: 160
+  max_train_chunks: 4000
+  max_test_chunks: 200
+grpo:
+  enabled: true
+  group_size: 4
+  epsilon: 0.2
+  kl_coef: 0.02
+  dr_grpo: true
+  think_len_bonus: 0.05
+  max_gen_length: 96
+  eval_reasoning_samples: 20
+  reward_fn: composite
+  reward_fn_config:
+    verifiers:
+      - name: math
+        weight: 0.8
+      - name: format
+        weight: 0.2
+  warmup_steps: 5
+  max_steps: 40
+  gradient_accumulation_steps: 1
+  mixed_precision: bf16
+  logging: tensorboard
+  log_interval: 2
+  save_steps: 20
+  eval_steps: 20
+training:
+  batch_size: 4
+  learning_rate: 0.00005
+  weight_decay: 0.0
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+  loss:
+    moe_load_balance_coef: 0.01
+seed: 42

@@ -5,19 +5,28 @@ from transformer_impl.datasets.base import BaseDatasetPreparer, DatasetOutput, c
 
 class HuggingFaceDatasetPreparer(BaseDatasetPreparer):
     HF_PATH = None
+    HF_CONFIG = None
     HF_SPLIT = "train"
     TEXT_FIELD = "text"
+    MAX_RAW_DOCS = 50000
+    DEFAULT_STREAMING = False
 
     def prepare(self, cfg):
+        cache_dir = cfg.get('cache_dir', './data')
+        tok_path = os.path.join(cache_dir, f'{self._safe_name()}_bpe.json')
         cache_path = self._cache_path(cfg)
         if cache_path and os.path.exists(cache_path):
             train_data, test_data = load_cached_chunks(cache_path)
+            tokenizer = None
+            if os.path.exists(tok_path):
+                from transformer_impl.datasets.tokenizer import BPETokenizer
+                tokenizer = BPETokenizer(path=tok_path)
             return DatasetOutput(
-                train_data=train_data,
-                test_data=test_data,
-                vocab_size=cfg.get('vocab_size', 4096),
-                pad_token_id=0,
-                tokenizer=None,
+                train_data=[{'text': c} for c in train_data],
+                test_data=[{'text': c} for c in test_data],
+                vocab_size=tokenizer.vocab_size if tokenizer else cfg.get('vocab_size', 4096),
+                pad_token_id=tokenizer.pad_token_id if tokenizer else 0,
+                tokenizer=tokenizer,
             )
 
         try:
@@ -25,14 +34,27 @@ class HuggingFaceDatasetPreparer(BaseDatasetPreparer):
         except ImportError:
             raise ImportError("pip install datasets to use HuggingFace datasets")
 
-        dataset = load_dataset(self.HF_PATH, split=self.HF_SPLIT, streaming=cfg.get('streaming', False))
-        texts = [example[self.TEXT_FIELD] for example in dataset]
+        use_streaming = cfg.get('streaming', self.DEFAULT_STREAMING)
+        load_kwargs = {"split": self.HF_SPLIT, "streaming": use_streaming}
+        if self.HF_CONFIG is not None:
+            dataset = load_dataset(self.HF_PATH, self.HF_CONFIG, **load_kwargs)
+        else:
+            dataset = load_dataset(self.HF_PATH, **load_kwargs)
+
+        max_docs = cfg.get('max_raw_docs', self.MAX_RAW_DOCS)
+        texts = []
+        for idx, example in enumerate(dataset):
+            if max_docs and idx >= max_docs:
+                break
+            val = example.get(self.TEXT_FIELD)
+            if isinstance(val, str) and val.strip():
+                texts.append(val)
 
         from transformer_impl.datasets.tokenizer import train_bpe_tokenizer
         tokenizer = train_bpe_tokenizer(
             texts,
             vocab_size=cfg.get('vocab_size', 4096),
-            cache_path=os.path.join(cfg.get('cache_dir', './data'), f'{self.HF_PATH.replace("/", "_")}_bpe.json'),
+            cache_path=tok_path,
         )
 
         max_seq_len = cfg.get('max_seq_len', 512)
@@ -68,7 +90,7 @@ class HuggingFaceDatasetPreparer(BaseDatasetPreparer):
         if max_test and len(test_chunks) > max_test:
             test_chunks = test_chunks[:max_test]
 
-        if cache_path:
+        if cache_path and train_chunks and test_chunks:
             cache_chunks(cache_path, [c['text'] for c in train_chunks], [c['text'] for c in test_chunks])
 
         return DatasetOutput(
@@ -79,13 +101,18 @@ class HuggingFaceDatasetPreparer(BaseDatasetPreparer):
             tokenizer=tokenizer,
         )
 
+    def _safe_name(self):
+        base = self.HF_PATH.replace("/", "_") if self.HF_PATH else "hf_dataset"
+        if self.HF_CONFIG:
+            base = f"{base}_{self.HF_CONFIG}"
+        return base
+
     def _cache_path(self, cfg):
         cache_dir = cfg.get('cache_dir', './data')
         ml = cfg.get('max_seq_len', 512)
         st = cfg.get('train_stride', ml // 2)
         vs = cfg.get('vocab_size', 4096)
-        name = self.HF_PATH.replace("/", "_") if self.HF_PATH else "hf_dataset"
-        return os.path.join(cache_dir, f'{name}_sl{ml}_str{st}_voc{vs}.pt')
+        return os.path.join(cache_dir, f'{self._safe_name()}_sl{ml}_str{st}_voc{vs}.pt')
 
 
 class StreamingTextDataset(torch.utils.data.Dataset):

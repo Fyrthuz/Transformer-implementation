@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
-import math
 from . import register_attention
+
 
 @register_attention("ssm")
 class SSMBlock(torch.nn.Module):
@@ -21,7 +21,18 @@ class SSMBlock(torch.nn.Module):
         self.D = torch.nn.Parameter(torch.ones(d_model))
         self.dt = torch.nn.Parameter(torch.log(torch.ones(d_model) * 0.001))
 
-    def forward(self, x, mask=None):
+    def forward(
+        self,
+        x,
+        mask=None,
+        past_key_value=None,
+        use_cache=False,
+        position_offset=0,
+        rotary_emb=None,
+        alibi_bias=None,
+    ):
+        if past_key_value is not None or use_cache:
+            return self._forward_impl(x, mask=mask, past_key_value=past_key_value, use_cache=use_cache)
         if self.training:
             return torch.utils.checkpoint.checkpoint(
                 self._forward_impl, x, mask,
@@ -29,7 +40,7 @@ class SSMBlock(torch.nn.Module):
             )
         return self._forward_impl(x, mask)
 
-    def _forward_impl(self, x, mask=None):
+    def _forward_impl(self, x, mask=None, past_key_value=None, use_cache=False):
         B, T, D = x.shape
         inp = self.in_proj(x)
         x_proj, z = inp.chunk(2, dim=-1)
@@ -38,15 +49,27 @@ class SSMBlock(torch.nn.Module):
         dt = F.softplus(self.dt).view(1, 1, D)
         A = -torch.exp(self.A_log)
 
-        deltaA = torch.exp(dt.unsqueeze(-1) * A)
+        deltaA = torch.exp(dt.unsqueeze(-1) * A)  # (1, 1, D, d_state)
         deltaB_u = dt.unsqueeze(-1) * self.B * x_proj.unsqueeze(-1)
 
-        h = torch.zeros(B, D, self.d_state, device=x.device)
+        cache = None
+        if past_key_value is not None or use_cache:
+            from transformer_impl.inference.kv_cache import RecurrentStateCache
+            cache = past_key_value if past_key_value is not None else RecurrentStateCache()
+            h = cache.states.get("ssm_state", torch.zeros(B, D, self.d_state, device=x.device, dtype=x.dtype))
+        else:
+            h = torch.zeros(B, D, self.d_state, device=x.device, dtype=x.dtype)
+
         ys = []
+        dA = deltaA.squeeze(0).squeeze(0)  # (D, d_state)
         for t in range(T):
-            h = deltaA[:, :, t] * h + deltaB_u[:, t]
+            h = dA * h + deltaB_u[:, t]
             y = (h * self.C).sum(-1) + self.D * x_proj[:, t]
             ys.append(y)
-        y = torch.stack(ys, dim=1)
-        y = y * F.silu(z)
-        return self.out_proj(y)
+        y = torch.stack(ys, dim=1) * F.silu(z)
+        out = self.out_proj(y)
+        if cache is not None:
+            cache.update(T, ssm_state=h)
+        if use_cache:
+            return out, cache
+        return out

@@ -2,12 +2,22 @@ import os
 import json
 from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
 
+REASONING_SPECIAL_TOKENS = [
+    '<pad>', '<unk>', '<bos>', '<eos>',
+    '<think>', '</think>', '<answer>', '</answer>',
+]
+
+
 class CharTokenizer:
     def __init__(self, vocab_list):
         self.vocab_size = len(vocab_list)
         self.id_to_token = {i: c for i, c in enumerate(vocab_list)}
         self.token_to_id = {c: i for i, c in enumerate(vocab_list)}
         self.pad_token_id = self.token_to_id.get('<pad>', 0)
+        self.eos_token_id = None
+        self.bos_token_id = None
+        self.think_start_id = None
+        self.think_end_id = None
 
     def encode(self, text):
         return [self.token_to_id.get(c, self.pad_token_id) for c in text]
@@ -17,36 +27,66 @@ class CharTokenizer:
 
 
 class BPETokenizer:
-    def __init__(self, path=None, vocab_size=4096):
+    def __init__(self, path=None, vocab_size=4096, split_digits=False):
         self._target_vocab_size = vocab_size
+        self.split_digits = bool(split_digits)
         if path and os.path.exists(path):
             self.tokenizer = Tokenizer.from_file(path)
         else:
             self.tokenizer = Tokenizer(models.BPE())
-            self.tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            if self.split_digits:
+                self.tokenizer.pre_tokenizer = pre_tokenizers.Sequence([
+                    pre_tokenizers.Digits(individual_digits=True),
+                    pre_tokenizers.ByteLevel(add_prefix_space=False),
+                ])
+            else:
+                self.tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
             self.tokenizer.decoder = decoders.ByteLevel()
             self.tokenizer.post_processor = None
-        self.pad_token_id = 0
+        pad_id = self.tokenizer.token_to_id('<pad>') if self.tokenizer else None
+        self.pad_token_id = pad_id if pad_id is not None else 0
 
-    def train(self, texts, cache_path=None):
+    def train(self, texts, cache_path=None, extra_special_tokens=None):
+        special_tokens = list(REASONING_SPECIAL_TOKENS)
+        if extra_special_tokens:
+            for tok in extra_special_tokens:
+                if tok not in special_tokens:
+                    special_tokens.append(tok)
         trainer = trainers.BpeTrainer(
             vocab_size=self._target_vocab_size,
-            special_tokens=['<pad>', '<unk>', '<bos>', '<eos>'],
+            special_tokens=special_tokens,
             min_frequency=2,
         )
         if isinstance(texts, str):
             texts = [texts]
         self.tokenizer.train_from_iterator(texts, trainer)
         if cache_path:
-            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            os.makedirs(os.path.dirname(cache_path) if os.path.dirname(cache_path) else '.', exist_ok=True)
             self.tokenizer.save(cache_path)
-        self.pad_token_id = self.tokenizer.token_to_id('<pad>')
+        pad_id = self.tokenizer.token_to_id('<pad>')
+        self.pad_token_id = pad_id if pad_id is not None else 0
 
     def encode(self, text):
         return self.tokenizer.encode(text).ids
 
-    def decode(self, ids):
-        return self.tokenizer.decode(ids)
+    def decode(self, ids, skip_special_tokens=False):
+        return self.tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+    @property
+    def eos_token_id(self):
+        return self.tokenizer.token_to_id('<eos>')
+
+    @property
+    def bos_token_id(self):
+        return self.tokenizer.token_to_id('<bos>')
+
+    @property
+    def think_start_id(self):
+        return self.tokenizer.token_to_id('<think>')
+
+    @property
+    def think_end_id(self):
+        return self.tokenizer.token_to_id('</think>')
 
     @property
     def vocab_size(self):
@@ -58,11 +98,11 @@ class BPETokenizer:
         return self._target_vocab_size
 
 
-def train_bpe_tokenizer(texts, vocab_size=4096, cache_path=None):
+def train_bpe_tokenizer(texts, vocab_size=4096, cache_path=None, extra_special_tokens=None, split_digits=False):
     if cache_path and os.path.exists(cache_path):
         tok = BPETokenizer(path=cache_path)
         tok.pad_token_id = tok.tokenizer.token_to_id('<pad>') if tok.tokenizer.token_to_id('<pad>') is not None else 0
         return tok
-    tok = BPETokenizer(vocab_size=vocab_size)
-    tok.train(texts, cache_path=cache_path)
+    tok = BPETokenizer(vocab_size=vocab_size, split_digits=split_digits)
+    tok.train(texts, cache_path=cache_path, extra_special_tokens=extra_special_tokens)
     return tok

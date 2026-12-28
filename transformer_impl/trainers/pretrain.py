@@ -22,9 +22,13 @@ class PreTrainer(BaseTrainer):
         targets = tokens[:, 1:]
         mask = self.model.generate_causal_mask(inputs.size(1), self.device)
 
-        with torch.amp.autocast('cuda', enabled=self.scaler is not None):
-            logits = self.model(inputs, mask=mask)
-            loss = self.loss_fn(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+        with torch.amp.autocast('cuda', enabled=self.amp_enabled, dtype=self.amp_dtype):
+            if getattr(self.model, 'mtp_head', None) is not None:
+                logits, mtp_loss = self.model.forward_with_mtp(tokens, mask=mask, loss_fn=self.loss_fn)
+            else:
+                logits = self.model(inputs, mask=mask)
+                mtp_loss = 0.0
+            loss = self.loss_fn(logits.reshape(-1, self.vocab_size), targets.reshape(-1)) + mtp_loss
             aux = self.model.auxiliary_losses()
             if aux:
                 loss = loss + self.cfg.training.loss.moe_load_balance_coef * sum(aux)

@@ -1,0 +1,51 @@
+name: grpo_math_verifier
+model:
+  d_model: 256
+  num_layers: 6
+  dropout: 0.1
+  norm_type: rmsnorm
+  attention:
+    type: mla
+    num_heads: 4
+    kv_lora_rank: 48
+    qk_rope_head_dim: 16
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+dataset:
+  name: math
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+grpo:
+  enabled: true
+  group_size: 4
+  epsilon: 0.2
+  kl_coef: 0.01
+  max_gen_length: 256
+  reward_fn: composite
+  reward_fn_config:
+    verifiers:
+      - name: math
+        weight: 0.8
+      - name: format
+        weight: 0.2
+  warmup_steps: 50
+  max_steps: 5000
+  gradient_accumulation_steps: 2
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 500
+  eval_steps: 500
+training:
+  batch_size: 2
+  learning_rate: 0.000001
+  weight_decay: 0.0
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+seed: 42

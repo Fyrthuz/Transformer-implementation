@@ -1,37 +1,81 @@
-import torch
 import math
+import torch
 from . import register_attention
+from .sdpa import sdpa_attention
+from transformer_impl.norm import RMSNorm
+
 
 @register_attention("mha")
 class MultiHeadAttention(torch.nn.Module):
-    def __init__(self, d_model, num_heads, dropout=0.1, scale_attention=True, **kwargs):
+    def __init__(
+        self,
+        d_model,
+        num_heads,
+        dropout=0.1,
+        scale_attention=True,
+        use_flash_attention=True,
+        qk_norm=False,
+        **kwargs,
+    ):
         super().__init__()
         assert d_model % num_heads == 0
         self.d_model = d_model
         self.num_heads = num_heads
         self.d_k = d_model // num_heads
         self.scale_attention = scale_attention
+        self.use_flash_attention = use_flash_attention
+        self.qk_norm = qk_norm
         self.w_q = torch.nn.Linear(d_model, d_model, bias=False)
         self.w_k = torch.nn.Linear(d_model, d_model, bias=False)
         self.w_v = torch.nn.Linear(d_model, d_model, bias=False)
         self.w_o = torch.nn.Linear(d_model, d_model, bias=False)
         self.dropout = torch.nn.Dropout(dropout)
+        if qk_norm:
+            self.q_norm = RMSNorm(self.d_k)
+            self.k_norm = RMSNorm(self.d_k)
 
-    def forward(self, x, mask=None):
+    def forward(
+        self,
+        x,
+        mask=None,
+        past_key_value=None,
+        use_cache=False,
+        position_offset=0,
+        rotary_emb=None,
+        alibi_bias=None,
+    ):
         B, T, _ = x.shape
         q = self.w_q(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
         k = self.w_k(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
         v = self.w_v(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1))
-        if self.scale_attention:
-            scores = scores / math.sqrt(self.d_k)
-        if mask is not None:
-            if mask.dim() == 3:
-                mask = mask.unsqueeze(1)
-            scores = scores.masked_fill(mask == 0, float('-inf'))
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
-        attn = torch.dropout(torch.softmax(scores, dim=-1), self.dropout.p, train=self.training)
-        context = torch.matmul(attn, v)
+        if rotary_emb is not None:
+            q = rotary_emb.apply_rotary(q, position_offset=position_offset)
+            k = rotary_emb.apply_rotary(k, position_offset=position_offset)
+
+        new_cache = None
+        if past_key_value is not None or use_cache:
+            from transformer_impl.inference.kv_cache import StandardKVCache
+            cache = past_key_value if past_key_value is not None else StandardKVCache()
+            k, v = cache.update(k, v)
+            new_cache = cache
+
+        scale = (1.0 / math.sqrt(self.d_k)) if self.scale_attention else 1.0
+        context = sdpa_attention(
+            q, k, v,
+            mask=mask,
+            dropout_p=self.dropout.p,
+            training=self.training,
+            scale=scale,
+            use_flash=self.use_flash_attention,
+            attn_bias=alibi_bias,
+        )
         context = context.transpose(1, 2).contiguous().view(B, T, self.d_model)
-        return self.w_o(context)
+        out = self.w_o(context)
+        if use_cache:
+            return out, new_cache
+        return out

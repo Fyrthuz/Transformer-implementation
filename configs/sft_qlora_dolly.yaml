@@ -1,0 +1,48 @@
+name: sft_qlora_dolly
+model:
+  d_model: 256
+  num_layers: 6
+  dropout: 0.1
+  norm_type: rmsnorm
+  attention:
+    type: gqa
+    num_heads: 8
+    num_kv_heads: 2
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+peft:
+  enabled: true
+  method: qlora
+  r: 8
+  alpha: 16.0
+  dropout: 0.05
+  quant_block_size: 64
+  target_modules: ["w_q", "w_k", "w_v", "w_o", "w1", "w2", "w3"]
+dataset:
+  name: dolly
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+sft:
+  enabled: true
+  loss_on_response_only: true
+  warmup_steps: 100
+  max_steps: 5000
+  gradient_accumulation_steps: 2
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 500
+  eval_steps: 500
+training:
+  batch_size: 16
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+seed: 42

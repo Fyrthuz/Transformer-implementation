@@ -1,0 +1,8 @@
+name: looped_hybrid_reasoning
+stages:
+  - name: Cold-Start Reasoning SFT (Mamba-2 + MLA + DeepSeekMoE + ACT Looped)
+    command: sft
+    config: configs/looped_hybrid_mla_mamba2_reasoning.yaml
+  - name: GRPO-R1 RL Reasoning Refinement (Math + Format Composite Verifier)
+    command: grpo
+    config: configs/looped_hybrid_mla_mamba2_grpo.yaml

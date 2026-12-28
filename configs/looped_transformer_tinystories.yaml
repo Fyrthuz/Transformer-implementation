@@ -1,0 +1,59 @@
+name: looped_transformer_tinystories
+model:
+  d_model: 256
+  num_layers: 3
+  dropout: 0.1
+  norm_type: rmsnorm
+  norm_placement: pre
+  architecture: looped
+  looped:
+    prelude_layers: 1
+    core_layers: 1
+    coda_layers: 1
+    num_loops: 4
+    halting_type: act
+    act_threshold: 0.99
+    ponder_cost_coef: 0.01
+    input_injection: gated
+    step_embedding: true
+    bptt_steps: 2
+  attention:
+    type: gqa
+    num_heads: 8
+    num_kv_heads: 2
+    use_flash_attention: true
+    qk_norm: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    rope_theta: 10000.0
+    apply_to_qk: true
+dataset:
+  name: tinystories
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+  train_stride: 256
+pretrain:
+  enabled: true
+  warmup_steps: 500
+  max_steps: 30000
+  gradient_accumulation_steps: 2
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 1000
+  eval_steps: 500
+training:
+  batch_size: 16
+  learning_rate: 0.0003
+  weight_decay: 0.05
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+  loss:
+    type: cross_entropy
+    label_smoothing: 0.0
+    moe_load_balance_coef: 0.01
+seed: 42

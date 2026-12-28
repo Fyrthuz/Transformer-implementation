@@ -1,0 +1,40 @@
+name: rm_ultrafeedback
+model:
+  d_model: 256
+  num_layers: 6
+  dropout: 0.1
+  norm_type: rmsnorm
+  attention:
+    type: gqa
+    num_heads: 8
+    num_kv_heads: 2
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+dataset:
+  name: ultrafeedback
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+reward_model:
+  enabled: true
+  margin: 0.1
+  warmup_steps: 100
+  max_steps: 5000
+  gradient_accumulation_steps: 2
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 500
+  eval_steps: 500
+training:
+  batch_size: 8
+  learning_rate: 0.00005
+  weight_decay: 0.01
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+seed: 42

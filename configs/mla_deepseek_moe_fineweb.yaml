@@ -1,0 +1,62 @@
+name: mla_deepseek_moe_fineweb
+model:
+  d_model: 384
+  num_layers: 8
+  dropout: 0.1
+  norm_type: rmsnorm
+  norm_placement: pre
+  tie_word_embeddings: true
+  gradient_checkpointing: true
+  mtp_num_heads: 2
+  mtp_loss_coef: 0.3
+  attention:
+    type: mla
+    num_heads: 6
+    use_flash_attention: true
+    kv_lora_rank: 64
+    q_lora_rank: 96
+    qk_rope_head_dim: 16
+    absorb_weights: false
+  ffn:
+    type: deepseek_moe
+    d_ff: 1024
+    num_experts: 8
+    top_k: 2
+    num_shared_experts: 1
+    expert_type: swiglu
+    aux_loss_free: true
+    bias_update_speed: 0.001
+    router_z_loss_coef: 0.001
+  position:
+    type: yarn
+    max_len: 2048
+    original_max_len: 512
+    yarn_scale: 4.0
+    rope_theta: 10000.0
+    apply_to_qk: true
+dataset:
+  name: fineweb
+  tokenization: bpe
+  vocab_size: 16000
+  max_seq_len: 512
+  train_stride: 256
+pretrain:
+  enabled: true
+  warmup_steps: 1000
+  max_steps: 50000
+  gradient_accumulation_steps: 4
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 1000
+  eval_steps: 500
+training:
+  batch_size: 16
+  learning_rate: 0.0003
+  weight_decay: 0.1
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+  loss:
+    type: cross_entropy
+    label_smoothing: 0.0
+    moe_load_balance_coef: 0.01
+seed: 42

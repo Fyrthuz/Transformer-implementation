@@ -1,0 +1,140 @@
+name: chatgpt_140m_bilingual_grpo
+model:
+  d_model: 768
+  num_layers: 4
+  dropout: 0.05
+  norm_type: rmsnorm
+  norm_placement: pre
+  architecture: looped
+  residual_type: mhc
+  hc_expansion_rate: 4
+  hc_sinkhorn_iters: 5
+  gradient_checkpointing: true
+  mtp_num_heads: 1
+  mtp_loss_coef: 0.2
+  looped:
+    prelude_layers: 1
+    core_layers: 2
+    coda_layers: 1
+    num_loops: 2
+    halting_type: act
+    act_threshold: 0.99
+    ponder_cost_coef: 0.005
+    input_injection: gated
+    step_embedding: true
+    bptt_steps: 2
+  attention:
+    type: mla
+    num_heads: 12
+    kv_lora_rank: 128
+    q_lora_rank: 192
+    qk_rope_head_dim: 32
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 2048
+  position:
+    type: rope
+    max_len: 1024
+    rope_theta: 10000.0
+    apply_to_qk: true
+  layer_pattern:
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 64
+        chunk_size: 64
+      ffn:
+        type: swiglu
+        d_ff: 2048
+    - attention:
+        type: mla
+        num_heads: 12
+        kv_lora_rank: 128
+        q_lora_rank: 192
+        qk_rope_head_dim: 32
+        use_flash_attention: true
+      ffn:
+        type: deepseek_moe
+        d_ff: 2048
+        expert_d_ff: 2048
+        num_experts: 6
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+        bias_update_speed: 0.002
+        router_z_loss_coef: 0.001
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 64
+        chunk_size: 64
+      ffn:
+        type: deepseek_moe
+        d_ff: 2048
+        expert_d_ff: 2048
+        num_experts: 6
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+        bias_update_speed: 0.002
+        router_z_loss_coef: 0.001
+    - attention:
+        type: mla
+        num_heads: 12
+        kv_lora_rank: 128
+        q_lora_rank: 192
+        qk_rope_head_dim: 32
+        use_flash_attention: true
+      ffn:
+        type: swiglu
+        d_ff: 2048
+dataset:
+  name: sft_chatgpt_bilingual
+  tokenization: bpe
+  vocab_size: 32000
+  max_seq_len: 384
+  max_train_chunks: 40000
+  max_test_chunks: 400
+  packing: false
+grpo:
+  enabled: true
+  group_size: 6
+  epsilon: 0.2
+  kl_coef: 0.02
+  dr_grpo: true
+  think_len_bonus: 0.03
+  max_gen_length: 128
+  eval_reasoning_samples: 24
+  reward_fn: composite
+  reward_fn_config:
+    verifiers:
+      - name: process_math
+        weight: 0.85
+      - name: format
+        weight: 0.15
+  warmup_steps: 10
+  max_steps: 120
+  gradient_accumulation_steps: 1
+  mixed_precision: bf16
+  logging: tensorboard
+  log_interval: 5
+  save_steps: 60
+  eval_steps: 30
+training:
+  batch_size: 2
+  learning_rate: 0.00002
+  weight_decay: 0.0
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+  compile_model: false
+  fused_adamw: true
+  tf32: true
+  pin_memory: true
+  loss:
+    moe_load_balance_coef: 0.01
+seed: 42

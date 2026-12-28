@@ -1,12 +1,15 @@
 import yaml
 import copy
 from dataclasses import dataclass, field, asdict
-from typing import Literal, Any
+from typing import Literal, Any, get_origin, get_args
 
 
 @dataclass
 class AttentionConfig:
-    type: Literal["mha", "mqa", "gqa", "linear", "window", "dilated", "global_local", "mamba", "ssm"] = "mha"
+    type: Literal[
+        "mha", "mqa", "gqa", "linear", "window", "dilated", "global_local",
+        "mamba", "ssm", "mla", "diff_attn", "mamba2", "gated_deltanet",
+    ] = "mha"
     num_heads: int = 8
     num_kv_heads: int | None = None
     window_size: int | None = None
@@ -15,20 +18,87 @@ class AttentionConfig:
     expand_factor: int = 2
     d_conv: int = 4
     scale_attention: bool = True
+    use_flash_attention: bool = True
+    qk_norm: bool = False
+    # MLA params
+    kv_lora_rank: int = 64
+    q_lora_rank: int | None = None
+    qk_nope_head_dim: int | None = None
+    qk_rope_head_dim: int = 32
+    v_head_dim: int | None = None
+    absorb_weights: bool = False
+    # Mamba-2 / Gated DeltaNet params
+    headdim: int = 32
+    chunk_size: int = 64
+    ngroups: int = 1
+    num_v_heads: int | None = None
+
 
 @dataclass
 class FFNConfig:
-    type: Literal["standard", "swiglu", "gated", "moe"] = "standard"
+    type: Literal["standard", "swiglu", "gated", "moe", "deepseek_moe", "expert_choice_moe"] = "standard"
     d_ff: int = 1024
     activation: str = "gelu"
     num_experts: int = 8
     top_k: int = 2
+    # Advanced MoE params
+    expert_type: str = "swiglu"
+    num_shared_experts: int = 1
+    expert_d_ff: int | None = None
+    router_z_loss_coef: float = 0.001
+    aux_loss_free: bool = True
+    bias_update_speed: float = 0.001
+    capacity_factor: float | None = None
+    router_jitter: float = 0.0
+
 
 @dataclass
 class PositionConfig:
-    type: Literal["sinusoidal", "rope", "none"] = "sinusoidal"
+    type: Literal["sinusoidal", "rope", "yarn", "alibi", "none"] = "sinusoidal"
     max_len: int = 5000
     rope_theta: float = 10000.0
+    yarn_scale: float = 2.0
+    original_max_len: int = 512
+    apply_to_qk: bool = True
+
+
+@dataclass
+class LoopedConfig:
+    prelude_layers: int = 1
+    core_layers: int = 1
+    coda_layers: int = 1
+    num_loops: int = 4
+    halting_type: Literal["fixed", "act", "ponder"] = "fixed"
+    act_threshold: float = 0.99
+    ponder_cost_coef: float = 0.01
+    ponder_prior: float = 0.5
+    input_injection: Literal["add", "gated", "none"] = "gated"
+    step_embedding: bool = True
+    bptt_steps: int | None = None
+
+
+@dataclass
+class PEFTConfig:
+    enabled: bool = False
+    method: Literal["lora", "dora", "qlora"] = "lora"
+    r: int = 8
+    alpha: float = 16.0
+    dropout: float = 0.05
+    target_modules: list[str] = field(
+        default_factory=lambda: ["w_q", "w_k", "w_v", "w_o", "w_dkv", "w_uk", "w_uv", "w1", "w2", "w3"]
+    )
+    quant_block_size: int = 64
+
+
+@dataclass
+class DistributedConfig:
+    strategy: Literal["none", "ddp", "fsdp", "tp", "pp"] = "none"
+    tp_size: int = 1
+    pp_size: int = 1
+    pp_schedule: Literal["gpipe", "1f1b"] = "1f1b"
+    num_microbatches: int = 4
+    fsdp_sharding: str = "full"
+
 
 @dataclass
 class LossConfig:
@@ -37,6 +107,7 @@ class LossConfig:
     ignore_index: str = "auto"
     moe_load_balance_coef: float = 0.01
     focal_gamma: float | None = None
+
 
 @dataclass
 class TrainingStageMixin:
@@ -49,6 +120,11 @@ class TrainingStageMixin:
     warmup_steps: int = 0
     max_steps: int = 100000
     save_total_limit: int = 3
+    auto_budget: bool = False
+    tokens_per_param: float | None = None
+    target_epochs: float | None = None
+    max_epochs_warning: float = 4.0
+
 
 @dataclass
 class PretrainConfig(TrainingStageMixin):
@@ -65,6 +141,7 @@ class PretrainConfig(TrainingStageMixin):
     resume_from: str | None = None
     streaming: bool = False
 
+
 @dataclass
 class SFTConfig(TrainingStageMixin):
     enabled: bool = False
@@ -79,6 +156,21 @@ class SFTConfig(TrainingStageMixin):
     warmup_steps: int = 0
     max_steps: int = 100000
 
+
+@dataclass
+class RewardModelConfig(TrainingStageMixin):
+    enabled: bool = False
+    margin: float = 0.0
+    gradient_accumulation_steps: int = 1
+    mixed_precision: str | None = None
+    logging: str = "tensorboard"
+    log_interval: int = 10
+    save_steps: int = 500
+    eval_steps: int = 500
+    warmup_steps: int = 0
+    max_steps: int = 5000
+
+
 @dataclass
 class DPOConfig(TrainingStageMixin):
     enabled: bool = False
@@ -92,6 +184,7 @@ class DPOConfig(TrainingStageMixin):
     warmup_steps: int = 0
     max_steps: int = 100000
 
+
 @dataclass
 class PPOConfig(TrainingStageMixin):
     enabled: bool = False
@@ -99,6 +192,10 @@ class PPOConfig(TrainingStageMixin):
     clip_range: float = 0.2
     vf_coef: float = 0.5
     max_gen_length: int = 256
+    reward_model_path: str | None = None
+    gamma: float = 1.0
+    gae_lambda: float = 0.95
+    normalize_rewards: bool = True
     gradient_accumulation_steps: int = 1
     mixed_precision: str | None = None
     logging: str = "tensorboard"
@@ -107,6 +204,7 @@ class PPOConfig(TrainingStageMixin):
     eval_steps: int = 500
     warmup_steps: int = 0
     max_steps: int = 100000
+
 
 @dataclass
 class GRPOConfig(TrainingStageMixin):
@@ -117,6 +215,9 @@ class GRPOConfig(TrainingStageMixin):
     max_gen_length: int = 1024
     reward_fn: str = "exact_match"
     reward_fn_config: dict | None = None
+    dr_grpo: bool = False
+    think_len_bonus: float = 0.0
+    eval_reasoning_samples: int = 20
     gradient_accumulation_steps: int = 1
     mixed_precision: str | None = None
     logging: str = "tensorboard"
@@ -125,6 +226,7 @@ class GRPOConfig(TrainingStageMixin):
     eval_steps: int = 500
     warmup_steps: int = 0
     max_steps: int = 100000
+
 
 @dataclass
 class ModelConfig:
@@ -135,9 +237,22 @@ class ModelConfig:
     ffn_dropout: float | None = None
     embedding_dropout: float | None = None
     stochastic_depth: float = 0.0
+    norm_type: str = "layernorm"
+    norm_placement: Literal["pre", "post", "sandwich"] = "pre"
+    tie_word_embeddings: bool = False
+    gradient_checkpointing: bool = False
+    architecture: Literal["standard", "looped"] = "standard"
+    residual_type: Literal["standard", "mhc"] = "standard"
+    hc_expansion_rate: int = 4
+    hc_sinkhorn_iters: int = 10
+    mtp_num_heads: int = 0
+    mtp_loss_coef: float = 0.3
     attention: AttentionConfig = field(default_factory=AttentionConfig)
     ffn: FFNConfig = field(default_factory=FFNConfig)
     position: PositionConfig = field(default_factory=PositionConfig)
+    looped: LoopedConfig = field(default_factory=LoopedConfig)
+    layer_pattern: list[dict[str, Any]] | None = None
+
 
 @dataclass
 class DatasetConfig:
@@ -150,6 +265,8 @@ class DatasetConfig:
     cache_dir: str = "./data"
     max_train_chunks: int = 35000
     max_test_chunks: int = 2000
+    packing: bool = False
+
 
 @dataclass
 class TrainConfig:
@@ -168,7 +285,13 @@ class TrainConfig:
     eval_steps: int | None = None
     logging: str | None = None
     resume_from: str | None = None
+    compile_model: bool = False
+    fused_adamw: bool = True
+    tf32: bool = True
+    num_workers: int = 0
+    pin_memory: bool = True
     loss: LossConfig = field(default_factory=LossConfig)
+
 
 @dataclass
 class ExperimentConfig:
@@ -178,9 +301,12 @@ class ExperimentConfig:
     training: TrainConfig = field(default_factory=TrainConfig)
     pretrain: PretrainConfig = field(default_factory=PretrainConfig)
     sft: SFTConfig = field(default_factory=SFTConfig)
+    reward_model: RewardModelConfig = field(default_factory=RewardModelConfig)
     dpo: DPOConfig = field(default_factory=DPOConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     grpo: GRPOConfig = field(default_factory=GRPOConfig)
+    peft: PEFTConfig = field(default_factory=PEFTConfig)
+    distributed: DistributedConfig = field(default_factory=DistributedConfig)
     seed: int = 42
 
 
@@ -222,20 +348,41 @@ def dict_to_dataclass(dc_type, data: dict):
 
     kwargs = {}
     for key, value in data.items():
-        if key in field_types:
-            ft = field_types[key]
-            if hasattr(ft, '__dataclass_fields__') and isinstance(value, dict):
-                kwargs[key] = dict_to_dataclass(ft, value)
-            elif isinstance(value, dict):
-                for f in ft.__args__ if hasattr(ft, '__args__') else []:
-                    if hasattr(f, '__dataclass_fields__'):
-                        kwargs[key] = dict_to_dataclass(f, value)
-                        break
-                else:
-                    kwargs[key] = value
-            else:
-                kwargs[key] = _coerce(value, ft)
+        if key not in field_types:
+            continue
+        ft = field_types[key]
+        origin = get_origin(ft)
+        if origin is list:
+            kwargs[key] = copy.deepcopy(value)
+        elif hasattr(ft, '__dataclass_fields__') and isinstance(value, dict):
+            kwargs[key] = dict_to_dataclass(ft, value)
+        elif isinstance(value, dict):
+            args = get_args(ft)
+            matched = False
+            for a in args:
+                if hasattr(a, '__dataclass_fields__'):
+                    kwargs[key] = dict_to_dataclass(a, value)
+                    matched = True
+                    break
+            if not matched:
+                kwargs[key] = copy.deepcopy(value)
+        else:
+            kwargs[key] = _coerce(value, ft)
     return dc_type(**kwargs)
+
+
+def resolve_layer_model_config(model_cfg: ModelConfig, layer_idx: int) -> ModelConfig:
+    """Resolve per-layer ModelConfig by applying model_cfg.layer_pattern overrides if set."""
+    if not model_cfg.layer_pattern:
+        return model_cfg
+    override = model_cfg.layer_pattern[layer_idx % len(model_cfg.layer_pattern)]
+    if not override:
+        return model_cfg
+    base_dict = asdict(model_cfg)
+    base_dict.pop("layer_pattern", None)
+    merged = deep_merge(base_dict, override)
+    merged["layer_pattern"] = None
+    return dict_to_dataclass(ModelConfig, merged)
 
 
 def config_from_dict(data: dict) -> ExperimentConfig:

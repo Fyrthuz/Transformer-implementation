@@ -162,10 +162,14 @@ def train_model(model, model_cfg: ExperimentConfig, dataset_output, device, writ
             mask = model.generate_causal_mask(inputs.size(1), device)
 
             with torch.amp.autocast('cuda', enabled=scaler is not None):
-                logits = model(inputs, mask=mask)
+                if getattr(model, 'mtp_head', None) is not None:
+                    logits, mtp_loss = model.forward_with_mtp(batch, mask=mask, loss_fn=loss_fn)
+                else:
+                    logits = model(inputs, mask=mask)
+                    mtp_loss = 0.0
                 main_loss = loss_fn(logits.reshape(-1, vocab_size), targets.reshape(-1))
                 aux_losses = model.auxiliary_losses()
-                total_loss = main_loss + model_cfg.training.loss.moe_load_balance_coef * sum(aux_losses)
+                total_loss = main_loss + model_cfg.training.loss.moe_load_balance_coef * sum(aux_losses) + mtp_loss
                 total_loss = total_loss / accum_steps
 
             if scaler:
@@ -185,6 +189,8 @@ def train_model(model, model_cfg: ExperimentConfig, dataset_output, device, writ
                 else:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                     optimizer.step()
+                if hasattr(model, 'update_moe_biases'):
+                    model.update_moe_biases()
                 optimizer.zero_grad()
                 scheduler.step()
 

@@ -1,0 +1,8 @@
+name: chatbot_reasoning_200m_mhc_opt
+stages:
+  - name: Stage 1 — 203.75M Optimized Looped Hybrid + mHC (Packed + AutoBudget 3 ep)
+    command: sft
+    config: configs/chatbot_reasoning_200m_mhc_sft.yaml
+  - name: Stage 2 — 203.75M Optimized Looped Hybrid + mHC GRPO-R1
+    command: grpo
+    config: configs/chatbot_reasoning_200m_mhc_grpo.yaml

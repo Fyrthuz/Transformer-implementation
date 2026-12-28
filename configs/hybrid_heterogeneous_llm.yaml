@@ -1,0 +1,122 @@
+name: hybrid_heterogeneous_llm
+model:
+  d_model: 256
+  num_layers: 6
+  dropout: 0.1
+  norm_type: rmsnorm
+  norm_placement: pre
+  residual_type: mhc
+  hc_expansion_rate: 4
+  hc_sinkhorn_iters: 10
+  mtp_num_heads: 2
+  mtp_loss_coef: 0.25
+  attention:
+    type: mla
+    num_heads: 4
+    kv_lora_rank: 48
+    qk_rope_head_dim: 16
+    use_flash_attention: true
+  ffn:
+    type: swiglu
+    d_ff: 768
+  position:
+    type: rope
+    max_len: 1024
+    apply_to_qk: true
+  # Rich per-layer heterogeneous LLM definition (Jamba / DeepSeek / DeltaNet hybrid)
+  layer_pattern:
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 32
+        chunk_size: 32
+      ffn:
+        type: swiglu
+        d_ff: 768
+    - attention:
+        type: gated_deltanet
+        num_heads: 4
+        d_conv: 4
+      ffn:
+        type: deepseek_moe
+        d_ff: 512
+        num_experts: 8
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+    - attention:
+        type: window
+        num_heads: 4
+        window_size: 64
+        qk_norm: true
+      ffn:
+        type: deepseek_moe
+        d_ff: 512
+        num_experts: 8
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+    - attention:
+        type: diff_attn
+        num_heads: 4
+      ffn:
+        type: expert_choice_moe
+        d_ff: 512
+        num_experts: 8
+        top_k: 2
+        capacity_factor: 1.25
+    - attention:
+        type: mamba2
+        d_state: 16
+        expand_factor: 2
+        d_conv: 4
+        headdim: 32
+        chunk_size: 32
+      ffn:
+        type: deepseek_moe
+        d_ff: 512
+        num_experts: 8
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+    - attention:
+        type: mla
+        num_heads: 4
+        kv_lora_rank: 48
+        q_lora_rank: 64
+        qk_rope_head_dim: 16
+      ffn:
+        type: deepseek_moe
+        d_ff: 512
+        num_experts: 8
+        top_k: 2
+        num_shared_experts: 1
+        aux_loss_free: true
+dataset:
+  name: wikitext103
+  tokenization: bpe
+  vocab_size: 8192
+  max_seq_len: 256
+  train_stride: 128
+pretrain:
+  enabled: true
+  warmup_steps: 500
+  max_steps: 20000
+  gradient_accumulation_steps: 2
+  mixed_precision: bf16
+  logging: tensorboard
+  save_steps: 1000
+  eval_steps: 500
+training:
+  batch_size: 16
+  learning_rate: 0.0003
+  weight_decay: 0.05
+  grad_clip: 1.0
+  scheduler: warmup_cosine
+  loss:
+    type: cross_entropy
+    label_smoothing: 0.0
+    moe_load_balance_coef: 0.01
+seed: 42

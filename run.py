@@ -20,12 +20,18 @@ from transformer_impl.datasets import get_dataset_preparer
 from transformer_impl.attention import ATTENTION_REGISTRY
 from transformer_impl.ffn import FFN_REGISTRY
 from transformer_impl.position import POSITION_REGISTRY
+from transformer_impl.norm import NORM_REGISTRY, RMSNorm
+from transformer_impl.verifiers import VERIFIER_REGISTRY
 from transformer_impl.datasets import DATASET_REGISTRY
 
-from transformer_impl.trainers import PreTrainer, SFTTrainer, DPOTrainer, PPOTrainer, GRPOTrainer
+from transformer_impl.trainers import PreTrainer, SFTTrainer, RewardModelTrainer, DPOTrainer, PPOTrainer, GRPOTrainer
 
 
 def initialize_weights(m, d_model):
+    # Preserve PEFT adapter zero-init for lora_B / kaiming init for lora_A
+    from transformer_impl.peft.utils import PEFT_CLASSES
+    if isinstance(m, PEFT_CLASSES):
+        return
     if isinstance(m, torch.nn.Linear):
         torch.nn.init.xavier_uniform_(m.weight)
         if m.bias is not None:
@@ -33,6 +39,8 @@ def initialize_weights(m, d_model):
     elif isinstance(m, torch.nn.LayerNorm):
         torch.nn.init.constant_(m.weight, 1.0)
         torch.nn.init.constant_(m.bias, 0)
+    elif isinstance(m, RMSNorm):
+        torch.nn.init.constant_(m.weight, 1.0)
     elif isinstance(m, torch.nn.Embedding):
         torch.nn.init.normal_(m.weight, mean=0, std=d_model ** -0.5)
 
@@ -60,6 +68,7 @@ def cmd_train(args):
         'cache_dir': cfg.dataset.cache_dir,
         'max_train_chunks': cfg.dataset.max_train_chunks,
         'max_test_chunks': cfg.dataset.max_test_chunks,
+        'packing': getattr(cfg.dataset, 'packing', False),
     }
     dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
 
@@ -99,17 +108,24 @@ def cmd_generate(args):
     cfg = config_from_cli(args.config, overrides)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
-    dataset_cfg = {
-        'tokenization': cfg.dataset.tokenization,
-        'max_seq_len': cfg.dataset.max_seq_len,
-        'vocab_size': cfg.dataset.vocab_size,
-        'cache_dir': cfg.dataset.cache_dir,
-        'train_stride': cfg.dataset.train_stride,
-    }
-    dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
+    if getattr(args, "tokenizer", None):
+        from transformer_impl.datasets.tokenizer import BPETokenizer
+        tokenizer = BPETokenizer(path=args.tokenizer)
+        vocab_size = tokenizer.vocab_size
+    else:
+        dataset_preparer_cls = get_dataset_preparer(cfg.dataset.name)
+        dataset_cfg = {
+            'tokenization': cfg.dataset.tokenization,
+            'max_seq_len': cfg.dataset.max_seq_len,
+            'vocab_size': cfg.dataset.vocab_size,
+            'cache_dir': cfg.dataset.cache_dir,
+            'train_stride': cfg.dataset.train_stride,
+        }
+        dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
+        tokenizer = dataset_output.tokenizer
+        vocab_size = dataset_output.vocab_size
 
-    model = Transformer(cfg, dataset_output.vocab_size).to(device)
+    model = Transformer(cfg, vocab_size).to(device)
     if args.model_path and os.path.exists(args.model_path):
         from transformer_impl.utils.checkpointing import load_checkpoint_with_adaptation
         load_checkpoint_with_adaptation(args.model_path, model, device)
@@ -117,13 +133,52 @@ def cmd_generate(args):
         print("Warning: no model path provided or file not found. Using random weights.")
 
     model.eval()
-    generate_text(
-        model, dataset_output.tokenizer,
-        prompt=args.prompt,
-        max_chars=args.max_chars,
-        temperature=args.temperature,
-        device=device,
-    )
+    if getattr(args, "reasoning", False):
+        from transformer_impl.inference import ReasoningGenerator
+        rg = ReasoningGenerator(model, tokenizer, device=device)
+        if getattr(args, "best_of_n", 1) > 1:
+            res = rg.generate_best_of_n(
+                args.prompt,
+                n=args.best_of_n,
+                temperature=args.temperature,
+                min_think_tokens=getattr(args, "min_think_tokens", 0),
+                max_think_tokens=getattr(args, "max_think_tokens", args.max_chars),
+                num_loops=getattr(args, "num_loops", None),
+            )
+        else:
+            res = rg.generate_with_budget_forcing(
+                args.prompt,
+                min_think_tokens=getattr(args, "min_think_tokens", 0),
+                max_think_tokens=getattr(args, "max_think_tokens", args.max_chars),
+                temperature=args.temperature,
+                num_loops=getattr(args, "num_loops", None),
+            )
+        print(f"--- Thinking ({res.think_tokens} tok) ---\n{res.thinking}\n--- Answer ---\n{res.answer}")
+        if res.extracted_answer is not None:
+            print(f"[Extracted]: {res.extracted_answer}")
+        if res.votes:
+            print(f"[Votes]: {res.votes}")
+    elif getattr(args, "speculative", False) and model.mtp_head is not None:
+        from transformer_impl.inference import speculative_generate
+        prompt_ids = torch.tensor([tokenizer.encode(args.prompt)], device=device)
+        out_ids, stats = speculative_generate(
+            model, prompt_ids, max_new_tokens=args.max_chars,
+            temperature=args.temperature, device=device,
+        )
+        print(tokenizer.decode(out_ids[0, prompt_ids.size(1):].tolist()))
+        print(f"\n[Speculative stats] {stats}")
+    else:
+        generate_text(
+            model, tokenizer,
+            prompt=args.prompt,
+            max_chars=args.max_chars,
+            temperature=args.temperature,
+            device=device,
+            use_cache=not getattr(args, "no_cache", False),
+            top_k=getattr(args, "top_k", None),
+            top_p=getattr(args, "top_p", None),
+            num_loops=getattr(args, "num_loops", None),
+        )
 
 
 def _setup_model_and_data(args, cfg, device):
@@ -136,6 +191,7 @@ def _setup_model_and_data(args, cfg, device):
         'cache_dir': cfg.dataset.cache_dir,
         'max_train_chunks': cfg.dataset.max_train_chunks,
         'max_test_chunks': cfg.dataset.max_test_chunks,
+        'packing': getattr(cfg.dataset, 'packing', False),
     }
     dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
     model = Transformer(cfg, dataset_output.vocab_size).to(device)
@@ -186,6 +242,11 @@ def cmd_sft(args):
     cmd_stage_train('sft', SFTTrainer, args)
 
 
+def cmd_train_rm(args):
+    from transformer_impl.trainers import RewardModelTrainer
+    cmd_stage_train('reward_model', RewardModelTrainer, args)
+
+
 def cmd_dpo(args):
     from transformer_impl.trainers import DPOTrainer
     cmd_stage_train('dpo', DPOTrainer, args)
@@ -199,6 +260,87 @@ def cmd_ppo(args):
 def cmd_grpo(args):
     from transformer_impl.trainers import GRPOTrainer
     cmd_stage_train('grpo', GRPOTrainer, args)
+
+
+def cmd_quantize(args):
+    from transformer_impl.quantization import (
+        quantize_model_rtn, quantize_model_awq, quantize_model_gptq,
+        save_quantized_model, model_memory_bytes,
+    )
+    overrides = parse_cli_overrides(args.overrides)
+    cfg = config_from_cli(args.config, overrides)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model, ds = _setup_model_and_data(args, cfg, device)
+    if args.model_path and os.path.exists(args.model_path):
+        model = _load_model(args.model_path, model, device)
+    model.eval()
+
+    orig_mb = model_memory_bytes(model) / (1024 ** 2)
+    if args.method == 'rtn':
+        qmodel = quantize_model_rtn(model, bits=args.bits, group_size=args.group_size)
+    else:
+        calib = []
+        for item in ds.test_data[:args.calib_samples]:
+            ids = item.get('input_ids', item.get('text')) if isinstance(item, dict) else item
+            if ids is not None:
+                calib.append(torch.tensor(ids, dtype=torch.long).unsqueeze(0))
+        if not calib:
+            calib = [torch.randint(0, ds.vocab_size, (1, min(64, cfg.dataset.max_seq_len)))]
+        if args.method == 'awq':
+            qmodel = quantize_model_awq(model, calib, bits=args.bits, group_size=args.group_size, device=device)
+        else:
+            qmodel = quantize_model_gptq(model, calib, bits=args.bits, group_size=args.group_size, device=device)
+
+    q_mb = model_memory_bytes(qmodel) / (1024 ** 2)
+    save_quantized_model(qmodel, args.output, metadata={
+        'method': args.method, 'bits': args.bits, 'group_size': args.group_size,
+        'orig_mb': orig_mb, 'quant_mb': q_mb,
+    })
+    print(f"\nQuantized ({args.method.upper()} {args.bits}-bit): {orig_mb:.2f} MB -> {q_mb:.2f} MB | saved to {args.output}\n")
+
+
+def cmd_serve(args):
+    from transformer_impl.inference import InferenceEngine
+    from transformer_impl.serving import run_server
+    overrides = parse_cli_overrides(args.overrides)
+    cfg = config_from_cli(args.config, overrides)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if getattr(args, "tokenizer", None):
+        from transformer_impl.datasets.tokenizer import BPETokenizer
+        tokenizer = BPETokenizer(path=args.tokenizer)
+        model = Transformer(cfg, tokenizer.vocab_size).to(device)
+    else:
+        model, ds = _setup_model_and_data(args, cfg, device)
+        tokenizer = ds.tokenizer
+    if args.model_path and os.path.exists(args.model_path):
+        model = _load_model(args.model_path, model, device)
+    model.eval()
+    engine = InferenceEngine(model, tokenizer, device=device, max_batch_size=args.max_batch_size)
+    display_host = "localhost" if args.host == "0.0.0.0" else args.host
+    print(f"\n{'='*60}")
+    print(f"  Mini-ChatGPT Web UI : http://{display_host}:{args.port}/")
+    print(f"  OpenAI Chat API     : http://{display_host}:{args.port}/v1/chat/completions")
+    print(f"  OpenAPI Docs        : http://{display_host}:{args.port}/docs")
+    print(f"  Model               : {cfg.name} (device={device})")
+    print(f"{'='*60}\n")
+    run_server(engine, host=args.host, port=args.port, model_name=cfg.name)
+
+
+def cmd_benchmark(args):
+    from transformer_impl.eval import BenchmarkEvaluator
+    overrides = parse_cli_overrides(args.overrides)
+    cfg = config_from_cli(args.config, overrides)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model, ds = _setup_model_and_data(args, cfg, device)
+    if args.model_path and os.path.exists(args.model_path):
+        model = _load_model(args.model_path, model, device)
+    ev = BenchmarkEvaluator(model, ds.tokenizer, device=device)
+    tasks = [t.strip() for t in args.tasks.split(',') if t.strip()]
+    print(f"\n{'='*55}\n  Benchmarks — {cfg.name}\n{'='*55}")
+    for task in tasks:
+        res = ev.run_task(task, limit=args.limit, max_new_tokens=args.max_new_tokens)
+        print(f"  {task:<18s}: {res}")
+    print(f"{'='*55}\n")
 
 
 def cmd_pipeline(args):
@@ -268,6 +410,7 @@ def cmd_pipeline(args):
             'cache_dir': cfg.dataset.cache_dir,
             'max_train_chunks': cfg.dataset.max_train_chunks,
             'max_test_chunks': cfg.dataset.max_test_chunks,
+            'packing': getattr(cfg.dataset, 'packing', False),
         }
         dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
 
@@ -276,6 +419,9 @@ def cmd_pipeline(args):
             model.apply(lambda m: initialize_weights(m, cfg.model.d_model))
         else:
             model = model.to(device)
+            # Sync runtime stage toggle (e.g. gradient_checkpointing enabled for DPO/GRPO)
+            if hasattr(model, "cfg") and hasattr(model.cfg, "model"):
+                model.cfg.model.gradient_checkpointing = cfg.model.gradient_checkpointing
         if vocab_size is not None and vocab_size != dataset_output.vocab_size:
             model.output_layer = torch.nn.Linear(model.cfg.model.d_model, dataset_output.vocab_size).to(device)
             model.vocab_size = dataset_output.vocab_size
@@ -289,6 +435,7 @@ def cmd_pipeline(args):
         trainer_map = {
             'pretrain': PreTrainer,
             'sft': SFTTrainer,
+            'reward_model': RewardModelTrainer,
             'dpo': DPOTrainer,
             'ppo': PPOTrainer,
             'grpo': GRPOTrainer,
@@ -385,6 +532,7 @@ def cmd_sweep(args):
                 'cache_dir': cfg.dataset.cache_dir,
                 'max_train_chunks': cfg.dataset.max_train_chunks,
                 'max_test_chunks': cfg.dataset.max_test_chunks,
+                'packing': getattr(cfg.dataset, 'packing', False),
             }
             dataset_output = dataset_preparer_cls().prepare(dataset_cfg)
 
@@ -472,9 +620,31 @@ def cmd_list(args):
     for name in sorted(POSITION_REGISTRY.keys()):
         print(f"  - {name}")
 
-    print("\nAvailable Datasets:")
-    for name in sorted(DATASET_REGISTRY.keys()):
+    print("\nAvailable Normalization Layers:")
+    for name in sorted(NORM_REGISTRY.keys()):
         print(f"  - {name}")
+
+    print("\nAvailable GRPO Verifiers:")
+    for name in sorted(VERIFIER_REGISTRY.keys()):
+        print(f"  - {name}")
+
+    print("\nAvailable Architectures: standard, looped (fixed | act | ponder), hybrid (layer_pattern)")
+    print("Available Residuals: standard, mhc (Manifold-Constrained Hyper-Connections)")
+    print("Available PEFT Methods: lora, dora, qlora (NF4)")
+    print("Available Quantization Methods: rtn (int8/int4), awq (int4/int8), gptq (int4/int8)")
+    print("Available Distributed Strategies: ddp, fsdp, tp, pp (gpipe | 1f1b)")
+
+    from transformer_impl.datasets import DATASET_CATEGORIES
+    print(f"\nAvailable Datasets ({len(DATASET_REGISTRY)} total):")
+    categorized = set()
+    for cat, names in DATASET_CATEGORIES.items():
+        present = [n for n in names if n in DATASET_REGISTRY]
+        if present:
+            print(f"  [{cat}] ({len(present)}): {', '.join(present)}")
+            categorized.update(present)
+    extras = sorted(n for n in DATASET_REGISTRY if n not in categorized)
+    if extras:
+        print(f"  [Other] ({len(extras)}): {', '.join(extras)}")
     print()
 
 
@@ -496,16 +666,54 @@ def main():
     gen_parser = subparsers.add_parser('generate', help='Generate text with trained model')
     gen_parser.add_argument('-c', '--config', type=str, default=None, help='Path to YAML config file')
     gen_parser.add_argument('-m', '--model-path', type=str, default='best_model.pt', help='Path to model checkpoint')
+    gen_parser.add_argument('--tokenizer', type=str, default=None, help='Path to cached BPE tokenizer JSON (skips dataset reload)')
     gen_parser.add_argument('-p', '--prompt', type=str, default='BAPTISTA:\n', help='Text prompt')
     gen_parser.add_argument('-t', '--temperature', type=float, default=0.7, help='Sampling temperature')
-    gen_parser.add_argument('-n', '--max-chars', type=int, default=500, help='Max characters to generate')
+    gen_parser.add_argument('-n', '--max-chars', type=int, default=500, help='Max tokens to generate')
+    gen_parser.add_argument('--top-k', type=int, default=None, help='Top-k sampling')
+    gen_parser.add_argument('--top-p', type=float, default=None, help='Nucleus top-p sampling')
+    gen_parser.add_argument('--no-cache', action='store_true', help='Disable KV-cache during generation')
+    gen_parser.add_argument('--num-loops', type=int, default=None, help='Override num_loops for LoopedTransformer')
+    gen_parser.add_argument('--speculative', action='store_true', help='Use MTP speculative decoding if available')
+    gen_parser.add_argument('--reasoning', action='store_true', help='Use ReasoningGenerator with budget forcing')
+    gen_parser.add_argument('--min-think-tokens', type=int, default=0, help='Min thinking tokens (budget forcing)')
+    gen_parser.add_argument('--max-think-tokens', type=int, default=128, help='Max thinking tokens (budget forcing)')
+    gen_parser.add_argument('--best-of-n', type=int, default=1, help='Self-consistency majority vote over N traces')
     gen_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
 
     _add_stage_parser('pretrain', 'Pre-training from scratch on large corpus')
     _add_stage_parser('sft', 'Supervised fine-tuning on instruction data')
+    _add_stage_parser('train_rm', 'Train a Bradley-Terry Reward Model for PPO')
     _add_stage_parser('dpo', 'Direct Preference Optimization alignment')
     _add_stage_parser('ppo', 'PPO alignment with reward model')
     _add_stage_parser('grpo', 'Group Relative Policy Optimization for reasoning')
+
+    q_parser = subparsers.add_parser('quantize', help='Quantize a model checkpoint (RTN, AWQ, GPTQ)')
+    q_parser.add_argument('-c', '--config', type=str, required=True, help='Path to YAML config file')
+    q_parser.add_argument('-m', '--model-path', type=str, default=None, help='Path to checkpoint')
+    q_parser.add_argument('--method', choices=['rtn', 'awq', 'gptq'], default='rtn')
+    q_parser.add_argument('--bits', type=int, choices=[4, 8], default=4)
+    q_parser.add_argument('--group-size', type=int, default=128)
+    q_parser.add_argument('--calib-samples', type=int, default=16)
+    q_parser.add_argument('-o', '--output', type=str, default='quantized_model.pt')
+    q_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
+
+    srv_parser = subparsers.add_parser('serve', help='Serve model via OpenAI-compatible REST API')
+    srv_parser.add_argument('-c', '--config', type=str, required=True, help='Path to YAML config file')
+    srv_parser.add_argument('-m', '--model-path', type=str, default=None, help='Path to checkpoint')
+    srv_parser.add_argument('--tokenizer', type=str, default=None, help='Path to cached BPE tokenizer JSON (instant startup)')
+    srv_parser.add_argument('--host', type=str, default='0.0.0.0')
+    srv_parser.add_argument('--port', type=int, default=8000)
+    srv_parser.add_argument('--max-batch-size', type=int, default=16)
+    srv_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
+
+    bench_parser = subparsers.add_parser('benchmark', help='Evaluate checkpoint on LLM benchmarks')
+    bench_parser.add_argument('-c', '--config', type=str, required=True, help='Path to YAML config file')
+    bench_parser.add_argument('-m', '--model-path', type=str, default=None, help='Path to checkpoint')
+    bench_parser.add_argument('--tasks', type=str, default='hellaswag,arc_easy,mmlu,gsm8k')
+    bench_parser.add_argument('--limit', type=int, default=50)
+    bench_parser.add_argument('--max-new-tokens', type=int, default=128)
+    bench_parser.add_argument('overrides', nargs='*', help='Config overrides: key=value')
 
     pipeline_parser = subparsers.add_parser('pipeline', help='Run multi-stage training pipeline')
     pipeline_parser.add_argument('-c', '--config', type=str, required=True, help='Path to pipeline YAML config')
@@ -527,12 +735,20 @@ def main():
         cmd_pretrain(args)
     elif args.command == 'sft':
         cmd_sft(args)
+    elif args.command == 'train_rm':
+        cmd_train_rm(args)
     elif args.command == 'dpo':
         cmd_dpo(args)
     elif args.command == 'ppo':
         cmd_ppo(args)
     elif args.command == 'grpo':
         cmd_grpo(args)
+    elif args.command == 'quantize':
+        cmd_quantize(args)
+    elif args.command == 'serve':
+        cmd_serve(args)
+    elif args.command == 'benchmark':
+        cmd_benchmark(args)
     elif args.command == 'pipeline':
         cmd_pipeline(args)
     elif args.command == 'sweep':

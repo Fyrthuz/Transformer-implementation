@@ -13,6 +13,7 @@ def device():
 
 
 def pytest_sessionfinish(session, exitstatus):
-    for d in os.listdir('runs'):
-        if d.startswith('test_') or d.startswith('_tmp_test_'):
-            shutil.rmtree(os.path.join('runs', d), ignore_errors=True)
+    if os.path.isdir('runs'):
+        for d in os.listdir('runs'):
+            if d.startswith('test_') or d.startswith('_tmp_test_'):
+                shutil.rmtree(os.path.join('runs', d), ignore_errors=True)
