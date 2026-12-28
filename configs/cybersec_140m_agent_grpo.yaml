@@ -104,7 +104,7 @@ grpo:
   enabled: true
   group_size: 4
   epsilon: 0.2
-  kl_coef: 0.02
+  kl_coef: 0.04
   max_gen_length: 192
   enable_tools: true
   max_tool_calls: 3
@@ -112,13 +112,13 @@ grpo:
   eval_reasoning_samples: 8
   reward_fn: cyber_agent
   warmup_steps: 5
-  max_steps: 50
+  max_steps: 40
   gradient_accumulation_steps: 2
   mixed_precision: bf16
   logging: tensorboard
   log_interval: 5
-  save_steps: 25
-  eval_steps: 25
+  save_steps: 20
+  eval_steps: 20
 training:
   batch_size: 1
   learning_rate: 0.000005

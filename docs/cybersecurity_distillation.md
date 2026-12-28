@@ -171,7 +171,46 @@ El repositorio sigue un patrón uniforme de **registros desacoplados**, reutiliz
 3. **Tool Pack** (`@register_tool_pack("<mi_dominio>")`): registra un `ToolRegistry` de solo lectura en `transformer_impl/agents/` y úsalo desde `grpo.tool_pack`, `run.py generate --tool-pack <mi_dominio>` y `/v1/chat/completions` (`"tool_pack": "<mi_dominio>"`).
 4. **Pipeline YAML + Destilación**: reutiliza el bloque `model:` y tokenizador compartido para hacer *warm-start* limpio (`313/313` capas) y encadena `pretrain → sft → distill → dpo → grpo` con `run.py pipeline`.
 
-## 8. Tests
+## 8. Resultados del Entrenamiento Completo 143M (v1 vs. v2 con 40% Replay)
+
+Pipeline [pipeline_cybersec_140m_full.yaml](../configs/pipeline_cybersec_140m_full.yaml) + reanudación v2 [pipeline_cybersec_140m_post_distill.yaml](../configs/pipeline_cybersec_140m_post_distill.yaml) en RTX 5080 (warm-start `313/313` capas desde el checkpoint bilingüe de `143.06M`):
+
+### Curvas por etapa (Stages 1–3 compartidas + Stages 4–8 v2)
+
+| Etapa | Steps | Eval Loss | Eval PPL | Métricas clave |
+|---|---:|---:|---:|---|
+| **Stage 1: CPT** (`pretrain_cybersec`, 18.03M tok) | `3,000` | `2.2588 → 1.9730` | **`7.19`** | CVE/CVSS + 7,275 HackerOne sanitizados + Fenrir + CIRCL + replay EN/ES |
+| **Stage 2: SFT + CoT** (`sft_cybersec`, 22.3K raw / 8,818 packed) | `1,656` | `1.0466 → 0.9772` | **`2.66`** | Descenso limpio y sostenido |
+| **Stage 3: Distill JSD** (`cybersec_140m_distill`) | `400` | `0.9325 → 0.9293` | **`2.53`** | Mejora directa sobre SFT |
+| **Stage 4: DPO Defensivo** (v2) | `250` | `0.2199 → 0.1861` | **`1.20`** | `Margin=+5.438` · `Acc=92.2%` |
+| **Stage 5: GRPO-R1 Cyber** (v2) | `80` | `0.5661` | **`1.76`** | `MeanReward=0.804` · `PassRate=80.0%` · `Format=100%` |
+| **Stage 6: Agent SFT** (v2, 40% replay + `label_smoothing=0.05`) | `250` | `1.2239 → 0.8608` | **`2.37`** | Sin sobreajuste (en v1 cayó a `0.0006`) |
+| **Stage 7: Agent DPO** (v2; *`average_log_prob` añadido para futuros runs*) | `60` | `0.0000` | `1.00` | Sigmoide saturada por suma de longitudes (`Margin=+21.04`) |
+| **Stage 8: Agent GRPO-R1** (v2, `kl_coef=0.04`) | `40` | `0.0767` | **`1.08`** | `MeanReward=0.625` · `PassRate=50.0%` · `Format=75.0%` |
+
+### Comparativa Final de Benchmarks (`eval_cybersec_suite.py`)
+
+| Métrica | `Base_143M` | `S3_Distill` | `S5_GRPO_v2` | `S8_Agent (v1, sin replay)` | `S6_AgentSFT_v2` | `S8_AgentGRPO_v2` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`cyber_verifiable.pass@1`** (`n=50`) | `0.000` | `0.380` | **`0.400`** | `0.060` | `0.280` | **`0.300`** |
+| **`cyber_verifiable.mean_score`** | `0.000` | **`0.448`** | `0.431` | `0.161` | `0.375` | **`0.379`** |
+| `cyber_verifiable.score_ioc` | `0.000` | `0.940` | **`0.980`** | `0.457` | `0.900` | **`0.920`** |
+| `cyber_verifiable.score_sigma` | `0.000` | **`1.000`** | **`1.000`** | `0.000` | `0.571` | `0.571` |
+| `cyber_verifiable.score_yara` | `0.000` | **`1.000`** | **`1.000`** | `0.000` | **`1.000`** | **`1.000`** |
+| `cyber_verifiable.score_cidr` | `0.000` | **`0.200`** | `0.100` | `0.000` | **`0.200`** | **`0.200`** |
+| `cyber_verifiable.score_cvss` | `0.000` | **`0.100`** | `0.075` | `0.050` | `0.075` | `0.075` |
+| **`cyber_agent.pass@1`** (`n=24`) | `0.167` | `0.167` | `0.167` | **`0.875`** | **`0.583`** | `0.500` |
+| **`cyber_agent.mean_score`** | `0.208` | `0.375` | `0.286` | **`0.912`** | **`0.662`** | `0.579` |
+| `cyber_agent.tool_valid_rate` | `0.000` | `0.000` | `0.000` | **`0.833`** | `0.542` | `0.583` |
+| `mmlu_security.accuracy` (`n=50`) | **`0.320`** | `0.300` | `0.300` | `0.300` | `0.300` | `0.280` |
+| `secqa.accuracy` (`n=50`) | `0.220` | **`0.300`** | **`0.300`** | **`0.300`** | **`0.300`** | **`0.300`** |
+
+**Conclusión práctica:**
+- Para **razonamiento y artefactos de ciberseguridad** (`cyber_verifiable`): **`S5_GRPO_v2`** (`pass@1=40%`, `IOC=98%`, `Sigma=100%`, `YARA=100%`) o **`S3_Distill`** (`mean_score=0.448`).
+- Para **equilibrio híbrido (CyberSec + Tool Calling sin olvido catastrófico)**: **`S6_AgentSFT_v2`** / **`S8_AgentGRPO_v2`** (retiene `YARA=100%`, `IOC=92%`, `Sigma=57%`, `CIDR=20%`, `secqa=30%` y `cyber_agent=58.3%`).
+- Para **máximo *tool calling* sobre el sandbox de 8 herramientas**: **`S8_Agent v1`** (`cyber_agent pass@1=87.5%`, `mean_score=91.2%`, `tool_valid_rate=83.3%`). En v2 el LR/steps más conservador generó algo de sesgo hacia `lookup_cwe` en prompts mixtos; el siguiente paso al escalar (300M–1B o más pasos en `sft_cyber_agent` con **replay + `average_log_prob=true`** en DPO) cierra ambos mundos.
+
+## 9. Tests
 
 ```bash
 uv run pytest tests/test_distillation.py tests/test_cybersecurity.py tests/test_cyber_agent.py -v

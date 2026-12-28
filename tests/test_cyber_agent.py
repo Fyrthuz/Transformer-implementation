@@ -394,3 +394,32 @@ def test_tool_pack_registry_extensibility():
         assert reg.execute("ping_tool", {"x": "hello"}) == {"pong": "hello"}
     finally:
         TOOL_PACK_REGISTRY.pop(pack_name, None)
+
+
+def test_dpo_average_log_prob_normalization():
+    from transformer_impl.config import DPOConfig
+    from transformer_impl.trainers import DPOTrainer
+    from transformer_impl.datasets.base import DatasetOutput
+
+    cfg_sum = ExperimentConfig(
+        name="dpo_sum",
+        model=ModelConfig(d_model=16, num_layers=1, attention=AttentionConfig(type="mha", num_heads=2), ffn=FFNConfig(type="swiglu", d_ff=32), position=PositionConfig(type="rope", max_len=64)),
+        dataset=DatasetConfig(vocab_size=32, max_seq_len=32),
+        training=TrainConfig(batch_size=1, learning_rate=1e-4, tf32=False, fused_adamw=False, pin_memory=False),
+        dpo=DPOConfig(enabled=True, beta=0.2, average_log_prob=False, mixed_precision=None),
+    )
+    cfg_avg = ExperimentConfig(
+        name="dpo_avg",
+        model=cfg_sum.model, dataset=cfg_sum.dataset, training=cfg_sum.training,
+        dpo=DPOConfig(enabled=True, beta=0.2, average_log_prob=True, mixed_precision=None),
+    )
+    model = Transformer(cfg_sum, vocab_size=32).eval()
+    ds = DatasetOutput(train_data=[], test_data=[], vocab_size=32, pad_token_id=0, tokenizer=None)
+    t_sum = DPOTrainer(cfg_sum, model, ds, device="cpu")
+    t_avg = DPOTrainer(cfg_avg, model, ds, device="cpu")
+    inp = torch.randint(1, 32, (1, 21))
+    lp_sum = t_sum._batch_log_probs(model, inp)
+    lp_avg = t_avg._batch_log_probs(model, inp)
+    assert torch.isclose(lp_avg, lp_sum / 20.0, atol=1e-5)
+    t_sum.cleanup()
+    t_avg.cleanup()

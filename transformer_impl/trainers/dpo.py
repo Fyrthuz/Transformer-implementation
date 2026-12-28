@@ -11,6 +11,7 @@ class DPOTrainer(BaseTrainer):
     def __init__(self, cfg, model, dataset_output, device):
         super().__init__(cfg, model, dataset_output, device)
         self.beta = self.stage_cfg.beta
+        self.average_log_prob = bool(getattr(self.stage_cfg, "average_log_prob", False))
         self.ref_model = self._build_reference_model()
         self._last_dpo_stats: dict[str, float] = {}
 
@@ -87,6 +88,10 @@ class DPOTrainer(BaseTrainer):
         if self.pad_token_id is not None:
             valid = (targets != self.pad_token_id).float()
             tok_logps = tok_logps * valid
+            if self.average_log_prob:
+                return tok_logps.sum(-1) / valid.sum(-1).clamp_min(1.0)
+        elif self.average_log_prob:
+            return tok_logps.mean(-1)
         return tok_logps.sum(-1)
 
     def eval_step(self, batch):

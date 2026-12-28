@@ -175,6 +175,7 @@ class RewardModelConfig(TrainingStageMixin):
 class DPOConfig(TrainingStageMixin):
     enabled: bool = False
     beta: float = 0.1
+    average_log_prob: bool = False
     gradient_accumulation_steps: int = 1
     mixed_precision: str | None = None
     logging: str = "tensorboard"

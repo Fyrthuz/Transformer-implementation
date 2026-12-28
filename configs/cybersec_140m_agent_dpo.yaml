@@ -102,19 +102,20 @@ dataset:
   max_test_chunks: 60
 dpo:
   enabled: true
-  beta: 0.1
-  warmup_steps: 15
-  max_steps: 150
+  beta: 0.2
+  average_log_prob: true
+  warmup_steps: 10
+  max_steps: 60
   gradient_accumulation_steps: 4
   mixed_precision: bf16
   logging: tensorboard
-  log_interval: 10
-  save_steps: 75
-  eval_steps: 50
+  log_interval: 5
+  save_steps: 30
+  eval_steps: 20
 training:
   batch_size: 2
-  learning_rate: 0.00001
-  weight_decay: 0.01
+  learning_rate: 0.000005
+  weight_decay: 0.02
   grad_clip: 1.0
   scheduler: warmup_cosine
   compile_model: false

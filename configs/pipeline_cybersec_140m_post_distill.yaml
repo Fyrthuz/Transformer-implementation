@@ -1,0 +1,17 @@
+name: cybersec_140m_post_distill
+stages:
+  - name: Stage 4 — Defensive Preference Alignment DPO
+    command: dpo
+    config: configs/cybersec_140m_dpo.yaml
+  - name: Stage 5 — Verifiable CyberSec GRPO-R1 (CVSS + CIDR + IOC + CWE/MITRE + Sigma/YARA)
+    command: grpo
+    config: configs/cybersec_140m_grpo.yaml
+  - name: Stage 6 — Agentic Multi-Turn SFT (Diverse + 40% SFT Replay + Masked <tool_response>)
+    command: sft
+    config: configs/cybersec_140m_agent_sft.yaml
+  - name: Stage 7 — Agentic DPO (Calibrated Hard Negatives, beta=0.2)
+    command: dpo
+    config: configs/cybersec_140m_agent_dpo.yaml
+  - name: Stage 8 — Multi-Turn Environment-Masked GRPO-R1 (cyber_agent, kl=0.04)
+    command: grpo
+    config: configs/cybersec_140m_agent_grpo.yaml

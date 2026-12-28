@@ -512,7 +512,7 @@ def cmd_pipeline(args):
         cfg = config_from_cli(stage_args.config, overrides)
         setattr(getattr(cfg, command, cfg.training), 'enabled', True)
         if 'name' not in overrides:
-            cfg.name = make_run_name(cfg, prefix=f"{pipeline_name}_{command}", timestamp=timestamp)
+            cfg.name = make_run_name(cfg, prefix=f"{pipeline_name}_s{i+1:02d}_{command}", timestamp=timestamp)
         else:
             cfg.name = overrides['name']
 
